@@ -1,4 +1,6 @@
-print('[mcp_selftest] client script loaded')
+-- Event names and print prefixes follow the folder name, so a renamed copy does not answer the original's events.
+local RES = GetCurrentResourceName()
+print('[' .. RES .. '] client script loaded')
 
 MCPTest.register('has ped', function()
     MCPTest.truthy(PlayerPedId() ~= 0)
@@ -11,15 +13,15 @@ CreateThread(function()
     while true do
         Wait(0)
         if IsControlJustPressed(0, 38) and not placeOwnsE then
-            print('[mcp_selftest] MARK E pressed')
-            TriggerServerEvent('mcp_selftest:ePressed')
+            print('[' .. RES .. '] MARK E pressed')
+            TriggerServerEvent(RES .. ':ePressed')
         end
     end
 end)
 
 -- 2. A key mapping command. "+" runs on key down, "-" on key up.
-RegisterCommand('+selftest_key', function() print('[mcp_selftest] MARK keymap down') end, false)
-RegisterCommand('-selftest_key', function() print('[mcp_selftest] MARK keymap up') end, false)
+RegisterCommand('+selftest_key', function() print('[' .. RES .. '] MARK keymap down') end, false)
+RegisterCommand('-selftest_key', function() print('[' .. RES .. '] MARK keymap up') end, false)
 RegisterKeyMapping('+selftest_key', 'MCP selftest key', 'keyboard', 'F7')
 
 -- 3. A NUI page with a button and a text box.
@@ -29,13 +31,13 @@ local function setUi(open)
     uiOpen = open
     SetNuiFocus(open, open)
     SendNUIMessage({ action = open and 'open' or 'close' })
-    print('[mcp_selftest] MARK ui ' .. (open and 'opened' or 'closed'))
+    print('[' .. RES .. '] MARK ui ' .. (open and 'opened' or 'closed'))
 end
 
 RegisterCommand('selftest_ui', function() setUi(not uiOpen) end, false)
 
 RegisterNUICallback('buttonClicked', function(_, cb)
-    print('[mcp_selftest] MARK nui button clicked')
+    print('[' .. RES .. '] MARK nui button clicked')
     cb({ ok = true })
 end)
 
@@ -43,14 +45,14 @@ RegisterNUICallback('textSubmitted', function(data, cb)
     local text = tostring(data and data.text)
     local codes = {}
     for _, cp in utf8.codes(text) do codes[#codes + 1] = ('%X'):format(cp) end
-    print('[mcp_selftest] MARK nui text=' .. text)
-    print('[mcp_selftest] MARK nui codepoints=' .. table.concat(codes, ' '))
+    print('[' .. RES .. '] MARK nui text=' .. text)
+    print('[' .. RES .. '] MARK nui codepoints=' .. table.concat(codes, ' '))
     cb({ ok = true })
 end)
 
 RegisterNUICallback('claimReward', function(_, cb)
-    print('[mcp_selftest] MARK nui claim clicked')
-    TriggerServerEvent('mcp_selftest:claim')
+    print('[' .. RES .. '] MARK nui claim clicked')
+    TriggerServerEvent(RES .. ':claim')
     cb({ ok = true })
 end)
 
@@ -64,8 +66,8 @@ AddEventHandler('onResourceStop', function(name)
 end)
 
 -- 4. The server answers an E press with this event.
-RegisterNetEvent('mcp_selftest:reply', function(info)
-    print('[mcp_selftest] MARK client got reply ' .. tostring(info.label))
+RegisterNetEvent(RES .. ':reply', function(info)
+    print('[' .. RES .. '] MARK client got reply ' .. tostring(info.label))
 end)
 
 -- 5. Reward / denial notifications from the server.
@@ -77,13 +79,13 @@ MCPTest.register('reward text', function()
     MCPTest.eq(rewardText({ item = 'water_bottle', count = 1, cash = 50 }), 'water_bottle x1 +$50')
 end, { side = 'client' })
 
-RegisterNetEvent('mcp_selftest:reward', function(info)
-    print('[mcp_selftest] MARK reward received: ' .. rewardText(info))
+RegisterNetEvent(RES .. ':reward', function(info)
+    print('[' .. RES .. '] MARK reward received: ' .. rewardText(info))
     SendNUIMessage({ action = 'reward', text = 'Ödül alındı: ' .. rewardText(info) })
 end)
 
-RegisterNetEvent('mcp_selftest:denied', function(why)
-    print('[mcp_selftest] MARK reward denied: ' .. tostring(why))
+RegisterNetEvent(RES .. ':denied', function(why)
+    print('[' .. RES .. '] MARK reward denied: ' .. tostring(why))
     SendNUIMessage({ action = 'reward', text = 'Ödül verilmedi: ' .. tostring(why) })
 end)
 
@@ -128,17 +130,17 @@ end, { side = 'client' })
 
 local function started(name) return GetResourceState(name) == 'started' end
 
-RegisterNetEvent('mcp_selftest:targetTalk', function()
-    print('[mcp_selftest] MARK target talk picked')
+RegisterNetEvent(RES .. ':targetTalk', function()
+    print('[' .. RES .. '] MARK target talk picked')
 end)
 
 RegisterCommand('selftest_target_spawn', function()
     if targetPed and DoesEntityExist(targetPed) then
-        print('[mcp_selftest] MARK target ped already there')
+        print('[' .. RES .. '] MARK target ped already there')
         return
     end
     local h = loadModel('a_m_y_business_01')
-    if not h then print('[mcp_selftest] MARK target model failed'); return end
+    if not h then print('[' .. RES .. '] MARK target model failed'); return end
     local x, y = FIX.ped.x, FIX.ped.y
     local z = groundAt(x, y, FIX.ped.z)
     local ped = CreatePed(4, h, x, y, z, FIX.ped.w, false, true)
@@ -150,58 +152,58 @@ RegisterCommand('selftest_target_spawn', function()
     targetPed = ped
     if started('ox_target') then
         exports.ox_target:addLocalEntity(ped, {
-            { name = 'st_talk', label = 'Selftest talk', event = 'mcp_selftest:targetTalk' },
-            { name = 'st_server', label = 'Selftest server', serverEvent = 'mcp_selftest:targetServer' },
+            { name = 'st_talk', label = 'Selftest talk', event = RES .. ':targetTalk' },
+            { name = 'st_server', label = 'Selftest server', serverEvent = RES .. ':targetServer' },
         })
     elseif started('qb-target') then
         exports['qb-target']:AddTargetEntity(ped, {
             options = {
-                { num = 1, type = 'client', event = 'mcp_selftest:targetTalk', icon = 'fas fa-comment', label = 'Selftest talk' },
-                { num = 2, type = 'server', event = 'mcp_selftest:targetServer', icon = 'fas fa-server', label = 'Selftest server' },
+                { num = 1, type = 'client', event = RES .. ':targetTalk', icon = 'fas fa-comment', label = 'Selftest talk' },
+                { num = 2, type = 'server', event = RES .. ':targetServer', icon = 'fas fa-server', label = 'Selftest server' },
             },
             distance = 2.5,
         })
     end
     local c = GetEntityCoords(ped)
-    print(('[mcp_selftest] MARK target ped at %.3f %.3f %.3f'):format(c.x, c.y, c.z))
+    print(('[' .. RES .. '] MARK target ped at %.3f %.3f %.3f'):format(c.x, c.y, c.z))
 end, false)
 
 -- Menus. qb-menu: a main menu with a sub menu. ox_lib: a context menu with a sub menu, and a list menu.
-RegisterNetEvent('mcp_selftest:menuPick', function(data)
-    print('[mcp_selftest] MARK menu pick ' .. tostring(data and data.which))
+RegisterNetEvent(RES .. ':menuPick', function(data)
+    print('[' .. RES .. '] MARK menu pick ' .. tostring(data and data.which))
 end)
 
 local function mainMenu()
     exports['qb-menu']:openMenu({
         { header = 'Selftest menu', isMenuHeader = true },
-        { header = 'Open sub menu', txt = 'goes deeper', params = { event = 'mcp_selftest:subMenu' } },
-        { header = 'Main pick', params = { event = 'mcp_selftest:menuPick', args = { which = 'main' } } },
+        { header = 'Open sub menu', txt = 'goes deeper', params = { event = RES .. ':subMenu' } },
+        { header = 'Main pick', params = { event = RES .. ':menuPick', args = { which = 'main' } } },
     })
 end
 
-RegisterNetEvent('mcp_selftest:mainMenu', mainMenu)
+RegisterNetEvent(RES .. ':mainMenu', mainMenu)
 
-RegisterNetEvent('mcp_selftest:subMenu', function()
+RegisterNetEvent(RES .. ':subMenu', function()
     exports['qb-menu']:openMenu({
         { header = 'Selftest sub menu', isMenuHeader = true },
-        { header = 'Sub pick', params = { event = 'mcp_selftest:menuPick', args = { which = 'sub' } } },
-        { header = 'Back', params = { event = 'mcp_selftest:mainMenu' } },
+        { header = 'Sub pick', params = { event = RES .. ':menuPick', args = { which = 'sub' } } },
+        { header = 'Back', params = { event = RES .. ':mainMenu' } },
     })
 end)
 
 RegisterCommand('selftest_menu', function()
-    if not started('qb-menu') then print('[mcp_selftest] MARK menu qb-menu not started'); return end
+    if not started('qb-menu') then print('[' .. RES .. '] MARK menu qb-menu not started'); return end
     mainMenu()
 end, false)
 
 RegisterCommand('selftest_context', function()
-    if not started('ox_lib') then print('[mcp_selftest] MARK context ox_lib not started'); return end
+    if not started('ox_lib') then print('[' .. RES .. '] MARK context ox_lib not started'); return end
     exports.ox_lib:registerContext({
         id = 'st_ctx',
         title = 'Selftest context',
         options = {
             { title = 'Context sub', menu = 'st_ctx_sub' },
-            { title = 'Context pick', event = 'mcp_selftest:menuPick', args = { which = 'context' } },
+            { title = 'Context pick', event = RES .. ':menuPick', args = { which = 'context' } },
         },
     })
     exports.ox_lib:registerContext({
@@ -209,20 +211,20 @@ RegisterCommand('selftest_context', function()
         title = 'Selftest context sub',
         menu = 'st_ctx',
         options = {
-            { title = 'Context sub pick', event = 'mcp_selftest:menuPick', args = { which = 'context_sub' } },
+            { title = 'Context sub pick', event = RES .. ':menuPick', args = { which = 'context_sub' } },
         },
     })
     exports.ox_lib:showContext('st_ctx')
 end, false)
 
 RegisterCommand('selftest_listmenu', function()
-    if not started('ox_lib') then print('[mcp_selftest] MARK list ox_lib not started'); return end
+    if not started('ox_lib') then print('[' .. RES .. '] MARK list ox_lib not started'); return end
     exports.ox_lib:registerMenu({
         id = 'st_list',
         title = 'Selftest list',
         options = { { label = 'List one' }, { label = 'List two' } },
     }, function(sel)
-        print('[mcp_selftest] MARK list pick ' .. tostring(sel))
+        print('[' .. RES .. '] MARK list pick ' .. tostring(sel))
     end)
     exports.ox_lib:showMenu('st_list')
 end, false)
@@ -235,7 +237,7 @@ RegisterCommand('selftest_fixedprop', function()
         SetEntityCoordsNoOffset(benchObj, x, y, z, false, false, false)
     else
         local h = loadModel('prop_bench_01a')
-        if not h then print('[mcp_selftest] MARK fixedprop model failed'); return end
+        if not h then print('[' .. RES .. '] MARK fixedprop model failed'); return end
         benchObj = CreateObjectNoOffset(h, x, y, z, false, false, false)
         SetModelAsNoLongerNeeded(h)
         made[#made + 1] = benchObj
@@ -243,14 +245,14 @@ RegisterCommand('selftest_fixedprop', function()
     SetEntityHeading(benchObj, FIX.bench.w)
     FreezeEntityPosition(benchObj, true)
     local c = GetEntityCoords(benchObj)
-    print(('[mcp_selftest] MARK fixedprop at %.3f %.3f %.3f %.3f'):format(c.x, c.y, c.z, GetEntityHeading(benchObj)))
+    print(('[' .. RES .. '] MARK fixedprop at %.3f %.3f %.3f %.3f'):format(c.x, c.y, c.z, GetEntityHeading(benchObj)))
 end, false)
 
 -- Placement mode: the preview follows the camera ray. LEFT and RIGHT turn it, E confirms, BACKSPACE cancels.
 RegisterCommand('selftest_place', function()
-    if placing then print('[mcp_selftest] MARK place already running'); return end
+    if placing then print('[' .. RES .. '] MARK place already running'); return end
     local h = loadModel('prop_roadcone02a')
-    if not h then print('[mcp_selftest] MARK place model failed'); return end
+    if not h then print('[' .. RES .. '] MARK place model failed'); return end
     local p = GetEntityCoords(PlayerPedId())
     -- Made below the player, so the new prop never pushes the player up before its collision is off.
     local obj = CreateObjectNoOffset(h, p.x, p.y, p.z - 10.0, false, false, false)
@@ -260,7 +262,7 @@ RegisterCommand('selftest_place', function()
     placing = obj
     placeOwnsE = true
     made[#made + 1] = obj
-    print('[mcp_selftest] MARK place started')
+    print('[' .. RES .. '] MARK place started')
     CreateThread(function()
         local heading = 0.0
         local deadline = GetGameTimer() + 60000
@@ -288,18 +290,18 @@ RegisterCommand('selftest_place', function()
                 SetEntityCollision(obj, true, true)
                 FreezeEntityPosition(obj, true)
                 local c = GetEntityCoords(obj)
-                print(('[mcp_selftest] MARK place confirmed %.3f %.3f %.3f %.3f'):format(c.x, c.y, c.z, GetEntityHeading(obj)))
+                print(('[' .. RES .. '] MARK place confirmed %.3f %.3f %.3f %.3f'):format(c.x, c.y, c.z, GetEntityHeading(obj)))
                 placing = nil
             elseif IsControlJustPressed(0, 177) then
                 DeleteEntity(obj)
-                print('[mcp_selftest] MARK place cancelled')
+                print('[' .. RES .. '] MARK place cancelled')
                 placing = nil
             end
         end
         if placing == obj then
             DeleteEntity(obj)
             placing = nil
-            print('[mcp_selftest] MARK place timed out')
+            print('[' .. RES .. '] MARK place timed out')
         end
         -- One more frame, so the E loop does not see the confirming press as a fresh one.
         Wait(0)
@@ -325,7 +327,7 @@ local function cleanup()
     end
     made = {}
     targetPed, benchObj = nil, nil
-    print('[mcp_selftest] MARK cleanup ' .. n)
+    print('[' .. RES .. '] MARK cleanup ' .. n)
 end
 
 RegisterCommand('selftest_cleanup', cleanup, false)

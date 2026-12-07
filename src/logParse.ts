@@ -13,8 +13,19 @@ export interface RawLine {
 /** Splits "[      resources] Started resource x" into channel + text. Untagged lines keep channel undefined. */
 export function parseTaggedLine(line: string): { channel?: string; text: string } {
   const m = /^\[\s*([^\]\r\n]{1,64}?)\s*\] ?(.*)$/.exec(line);
-  if (!m) return { text: line };
-  return { channel: m[1], text: m[2] ?? '' };
+  if (m) return { channel: m[1], text: m[2] ?? '' };
+  // txAdmin writes the process streams of FXServer as "║   STDERR║ text". Node (server JS) prints unhandled promise
+  // rejections and its own warnings there, and those lines never pass the console listener of the bridge.
+  const s = /^║\s*([^║\r\n]{1,32}?)\s*║ ?(.*)$/.exec(line);
+  if (s) return { channel: s[1], text: s[2] ?? '' };
+  return { text: line };
+}
+
+/** Channel of the lines txAdmin copies from the FXServer process STDERR stream. */
+export const STDERR_CHANNEL = 'STDERR';
+
+export function isStderr(e: { channel?: string | undefined }): boolean {
+  return e.channel === STDERR_CHANNEL;
 }
 
 const SCRIPT_ERROR_RE = /SCRIPT ERROR: (@([^/\s:]+)\/([^:\s]+)):(\d+):\s?(.*)$/;
@@ -50,6 +61,17 @@ export function classifyLine(channel: string | undefined, text: string): LineCla
     out.line = Number(pe[3]);
     return out;
   }
+  if (channel === STDERR_CHANNEL) {
+    // Node output on STDERR: "(node:123) UnhandledPromiseRejectionWarning: Error: x" is an error of a script (its
+    // resource is in the "    at @res/file.js:1:2" frames that follow). The generic explanation line that node adds
+    // after it, the "(Use ... --trace-warnings)" hint and stack frames are not.
+    if (/UnhandledPromiseRejectionWarning: (?!Unhandled promise rejection\.)/.test(clean) || /^(?:\(node:\d+\) )?(?:Uncaught )?\w*Error\b/.test(clean)) {
+      out.level = 'error';
+    } else if (/^\(node:\d+\) (?:\[\w+\] )?\w*Warning\b/.test(clean) && !/UnhandledPromiseRejectionWarning: Unhandled promise rejection\./.test(clean)) {
+      out.level = 'warn';
+    }
+    return out;
+  }
   if (SCRIPT_ERROR_ANY_RE.test(clean)) out.level = 'error';
   else if (/^\s*\^1/.test(text) || /^(Couldn't start resource|Error\b|Failed to\b)/i.test(clean)) out.level = 'error';
   else if (
@@ -63,25 +85,49 @@ export function classifyLine(channel: string | undefined, text: string): LineCla
 
   const res = /^(?:Started|Stopping|Starting|Couldn't start|Restarting) resource (\S+?)\.?(?:\s|$)/.exec(clean);
   if (res?.[1]) out.resource = res[1];
-  else if (channel?.startsWith('script:')) out.resource = channel.slice('script:'.length);
-  else if (channel?.startsWith('resources:')) out.resource = channel.slice('resources:'.length);
+  else {
+    // Lines printed while an RCON command runs (the ensure itself) carry "rcon/" in front of the channel.
+    const ch = channel?.startsWith('rcon/') ? channel.slice('rcon/'.length) : channel;
+    if (ch?.startsWith('script:')) out.resource = ch.slice('script:'.length);
+    else if (ch?.startsWith('resources:')) out.resource = ch.slice('resources:'.length);
+  }
   return out;
 }
 
-function isContinuation(text: string): boolean {
+/** How an error line collects the lines after it: a Lua traceback, a JS load error stack or a node STDERR stack. */
+type TraceMode = 'lua' | 'js' | 'stderr';
+
+function traceModeOf(e: LogEvent): TraceMode | null {
+  if (SCRIPT_ERROR_ANY_RE.test(e.text)) return 'lua';
+  if (e.level !== 'error') return null;
+  if (e.channel === STDERR_CHANNEL) return 'stderr';
+  if (/^Error loading script \S+ in resource /.test(e.text)) return 'js';
+  return null;
+}
+
+/**
+ * Does `text` continue the error that is open? `prev` is the line absorbed just before it, if any. A JS load error is
+ * followed by "stack:", the error message again and "    at @res/file.js:4:9" frames. A node STDERR error by "    at"
+ * frames only.
+ */
+function continues(mode: TraceMode, text: string, prev: string | undefined): boolean {
   const t = stripColorCodes(text);
+  if (mode === 'stderr') return /^\s+at\s/.test(t);
+  if (mode === 'js') return t === 'stack:' || /^\s+at\s/.test(t) || (prev === 'stack:' && /^(?:Uncaught )?\w*Error\b/.test(t));
   return t.startsWith('> ') || t.startsWith(' ') || t.startsWith('\t') || t === '---' || t.startsWith('stack traceback');
 }
 
 /**
  * Turns raw lines into events. A SCRIPT ERROR line absorbs following lines of the same channel
- * that look like traceback/continuation ("> fn (...)", indented text, "---") into `trace`.
+ * that look like traceback/continuation ("> fn (...)", indented text, "---") into `trace`. A JS load error and a node
+ * STDERR error absorb their stack lines the same way.
  */
 export function linesToEvents(lines: RawLine[], source: LogSource, ts: number): LogEvent[] {
   const events: LogEvent[] = [];
   let open: LogEvent | null = null;
+  let mode: TraceMode | null = null;
   for (const raw of lines) {
-    if (open && raw.channel === open.channel && isContinuation(raw.text)) {
+    if (open && mode && raw.channel === open.channel && continues(mode, raw.text, open.trace?.at(-1))) {
       (open.trace ??= []).push(stripColorCodes(raw.text));
       continue;
     }
@@ -93,7 +139,8 @@ export function linesToEvents(lines: RawLine[], source: LogSource, ts: number): 
     if (cls.file !== undefined) ev.file = cls.file;
     if (cls.line !== undefined) ev.line = cls.line;
     events.push(ev);
-    if (SCRIPT_ERROR_ANY_RE.test(ev.text)) open = ev;
+    mode = traceModeOf(ev);
+    if (mode) open = ev;
   }
   return events;
 }
@@ -106,13 +153,32 @@ export function linesToEvents(lines: RawLine[], source: LogSource, ts: number): 
 export function stitchContinuations<T extends LogEvent>(events: T[]): T[] {
   const out: T[] = [];
   let open: T | null = null;
+  let mode: TraceMode | null = null;
   for (const e of events) {
-    if (open && e.level !== 'error' && !e.trace?.length && e.channel === open.channel && isContinuation(e.text)) {
+    // The repeated message after "stack:" of a JS load error is itself an error line: it belongs to the open error.
+    const jsRepeat = mode === 'js' && open?.trace?.at(-1) === 'stack:';
+    if (open && mode && (e.level !== 'error' || jsRepeat) && !e.trace?.length && e.channel === open.channel && continues(mode, e.text, open.trace?.at(-1))) {
       (open.trace ??= []).push(e.text);
       continue;
     }
-    open = SCRIPT_ERROR_ANY_RE.test(e.text) ? e : null;
+    mode = traceModeOf(e);
+    open = mode ? e : null;
     out.push(e);
   }
   return out;
+}
+
+/** Is `text` a trace line of the error `open` (a line the stitching would absorb into it)? */
+export function continuesTrace(open: LogEvent, text: string, prev?: string): boolean {
+  const mode = traceModeOf(open);
+  return mode !== null && continues(mode, text, prev);
+}
+
+/** The first "@res/file:line" frame of a stack, for errors whose own text names no file (JS and node errors). */
+export function frameOf(trace: string[] | undefined): { file: string; line: number } | undefined {
+  for (const t of trace ?? []) {
+    const m = /(@[\w.-]+\/[^\s:()]+):(\d+)/.exec(t);
+    if (m) return { file: m[1]!, line: Number(m[2]) };
+  }
+  return undefined;
 }

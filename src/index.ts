@@ -10,8 +10,7 @@ async function main(): Promise<void> {
   const config = loadConfig();
   logErr(`starting, resourcesDir=${config.resourcesDir}`);
   const ctx = createContext(config);
-  // The F8 console connects in the background and keeps retrying while the game is closed.
-  ctx.devcon.start();
+  // The F8 socket (devcon) is never opened here: client lines come from the client log file.
   const server = createServer(ctx);
   let closing = false;
   const shutdown = async (): Promise<void> => {

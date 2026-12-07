@@ -5,25 +5,26 @@ import { registerCodeTools } from './tools/codeTools.js';
 import { registerGameTools } from './tools/gameTools.js';
 import { registerInputTools } from './tools/inputTools.js';
 import { registerLogTools } from './tools/logTools.js';
+import { registerScenarioTools } from './tools/scenarioTools.js';
 import { registerServerTools } from './tools/serverTools.js';
 import { registerWorldTools } from './tools/worldTools.js';
 
 export const SERVER_NAME = 'fivem-dev-mcp';
 export const SERVER_VERSION = '0.1.0';
 
-export const INSTRUCTIONS = `FiveM dev loop on a local dev server (QBCore, Qbox, ESX or standalone). Start with status to see which channels and input paths work.
-Loop after each edit:
-1. lua_check the resource (cheap, offline).
-2. restart_and_verify <resource>. Fix FAIL errors (file:line + code) and repeat. Ignore "unrelated" unless they mention your code.
-3. Try it in game like the developer would. Read the script first to see how it is triggered: a control id in IsControlJustPressed, a RegisterKeyMapping command, or a NUI button. Before testing money or item logic, call player snapshot.
-4. Act with press_key (key "E", a control id, or a command like "+playerTarget"), nui_state to see what is open, nui_click and nui_type for buttons and fields. Each input tool waits, then lists the server and F8 errors that appeared after the action with file:line and code. Pass resource to separate your errors, expect for a log line that proves success, screenshot true to see the game and the open NUI pages. x,y for nui_click are pixels of the UI image by default (its caption gives the size; pass imageLayer "game" for pixels of the scene image).
-To go somewhere, place or check props and use target menus: teleport, world, look_at, target. A placement mode in a script: look_at the spot, press_key its keys, then world list to read where the prop ended up.
-5. player diff with the snapshot id. Money and items must change the way the script intends. No error and no change is a logic bug too.
-6. run_test and exec_lua for deeper checks, screenshot to see the scene and the open NUI pages (layer "both", "game" or "ui"; the UI image needs nui_devtools in F8).
+export const INSTRUCTIONS = `FiveM dev loop on a local dev server (QBCore, Qbox, ESX or standalone). Call status once to see which channels and input paths work, and again only when a tool says something is unreachable. Load every deferred tool you expect to need in ONE ToolSearch call (select: with a comma list).
+Shortest path:
+1. After an edit, call restart_and_verify <resource>. It runs the Lua syntax check itself and does not restart when that fails, so do not call lua_check first. Set runTests true to run the resource's MCPTest tests after a PASS. Fix FAIL errors (file:line + code) and repeat. Ignore "unrelated" unless it mentions your code. The result names the log window it watched and its timings. Errors that arrive after it returns show at the top of the next verifying result under LATE ERRORS.
+2. For a feature test write ONE run_scenario with its steps, or give restart_and_verify then to restart and test in one call. Save it with save_scenario, and after each fix rerun it by name: run_scenario with scenario set to the saved name. Do not split the test into many single calls. A PASS needs a game-data assertion (player, ui, world or coords). Log-only results are PASS_WEAK and server run_test results alone are SERVER_ONLY. A scenario PASS whose result shows a full log window needs no confirmation calls. Treat a PASS_WEAK, a short window or a LATE ERRORS block as not proven yet. Scenario steps cannot use exec_lua, server_command, client_command, resource_control, player writes or os input: the schema refuses them.
+3. Single input tools (press_key, nui_click, nui_type, teleport, set_waypoint, look_at, target, world) are for exploring. Pass resource and expect on each call. expect must be the log line that proves success, not the line that only says the handler was triggered. Read the script first to see how it is triggered: a control id in IsControlJustPressed, a RegisterKeyMapping command, or a NUI button. Pass diffPlayer true only when money, items or job logic is tested, and call player snapshot before the action.
+4. Find a button with nui_click by its text or selector. Do not take a screenshot in order to click. Take a screenshot only to answer a visual question (screenshot true). x,y for nui_click are pixels of the UI image by default (its caption gives the size; pass imageLayer "game" for pixels of the scene image).
+5. For server-only logic prefer run_test, which runs inside the game process. Use exec_lua only for a deeper check the user asked for.
+6. Put independent read-only calls in one message. Follow logs with read_server_log, read_client_console and wait_for_log using next_cursor. fxserver.log lags ~5 s and has no timestamps.
 7. Fix and go back to 1.
-Input needs the dev gate (mcp_bridge_dev, no untrusted player, a player in game). nui_* needs nui_devtools typed once by the user in the F8 console.
-Input runs in the background: the user may be using other windows while you test. Never use via "os" or bringToFront unless the user asked for real OS input; they take over the user's screen and are off unless the user set allowOsInput.
-Use read_server_log / read_client_console / wait_for_log with next_cursor to follow logs. fxserver.log lags ~5 s and has no timestamps.
+To go somewhere, place or check props and use target menus: teleport, world, look_at, target. A placement mode in a script: look_at the spot, press_key its keys, then world list to read where the prop ended up.
+Input needs the dev gate (mcp_bridge_dev, no untrusted player online, a player in game). nui_* needs nui_devtools typed once by the user in the F8 console.
+Input runs in the background. It never brings the game window to the front, never changes window focus and never sends real keyboard or mouse input, so the user can keep using other windows. Never use via "os" or bringToFront unless the user asked for real OS input; they take over the user's screen and are off unless the user set allowOsInput. via "os" is never chosen automatically or used as a fallback, and it fails with NOT_FOREGROUND while the game is not the active window unless bringToFront is true.
+An input result starts with RESULT <status> via <path> and lists every server and F8 error that appeared after the action, with file:line and code. OK only means no error was logged: pass diffPlayer true to see whether money, items or the job really changed.
 When the game is not connected, verdicts cover the server side only; launch_client joins the local server.
 Never restart protected resources unless the user asked; never touch mcp_bridge.
 Security rules:
@@ -42,5 +43,6 @@ export function createServer(ctx: AppContext): McpServer {
   registerInputTools(server, ctx);
   registerWorldTools(server, ctx);
   registerCodeTools(server, ctx);
+  registerScenarioTools(server, ctx);
   return server;
 }

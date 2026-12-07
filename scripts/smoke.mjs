@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const child = spawn(process.execPath, [join(root, 'dist', 'index.js')], { stdio: ['pipe', 'pipe', 'pipe'] });
+const child = spawn(process.execPath, [join(root, 'dist', 'index.js')], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, FIVEM_DEVCON: 'off' } });
 let buf = '';
 let stderr = '';
 const waiting = new Map();

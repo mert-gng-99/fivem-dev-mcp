@@ -9,8 +9,10 @@
   "bridgeToken": "<placeholder: run openssl rand -hex 32, same value as mcp_bridge_token>",
   "bridgeResourceName": "mcp_bridge",
   "protectedResources": ["mcp_bridge", "qb-core", "qbx_core", "es_extended", "ox_core", "ox_inventory", "ox_lib", "oxmysql"],
-  "devconPorts": [29200, 29300],
+  "devconPorts": [29200],
+  "devcon": "off",
   "settleMs": 6000,
   "nativesCacheDir": ".cache/natives",
-  "allowOsInput": false
+  "allowOsInput": false,
+  "scenariosDir": "scenarios"
 }

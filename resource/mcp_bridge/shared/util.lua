@@ -801,7 +801,7 @@ local ENTITY_SPEC = {
 local TELEPORT_SPEC = {
     method = 'str', fallbackFrom = 'str', commandSkipped = 'str', from = 'vec', goal = 'vec', to = 'vec', heading = 'num',
     distance = 'num', arrived = 'bool', groundFound = 'bool', inVehicle = 'bool', keptVehicle = 'bool',
-    settled = 'vec', drift = 'num',
+    settled = 'vec', drift = 'num', falling = 'bool',
 }
 local TARGET_SPEC = {
     res = 'str', command = 'str', holdId = 'str', success = 'bool', focused = 'bool', aim = AIM_SPEC, deadlineMs = 'int',

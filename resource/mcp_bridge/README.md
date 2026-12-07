@@ -166,7 +166,7 @@ Body: `action` is one of the following, plus optional `player`.
   `no_qb_core`, `not_registered`, `no_ace`, `needs_ground`, `zero_axis` or `forced`. `prefer: "command"` with a skip is
   `command_unknown`. The bridge never grants an ace. The command text is built from the validated numbers only.
   The reply has `teleport` with `method`, `fallbackFrom`, `from`, `goal`, `to`, `heading`, `distance`, `arrived`,
-  `groundFound`, `inVehicle`, `keptVehicle` and `serverCoords` (what the server reads for the player, which can lag a
+  `groundFound`, `inVehicle`, `keptVehicle`, `falling` (the player fell through the map after the move and was put back where the teleport started, `arrived` is then false) and `serverCoords` (what the server reads for the player, which can lag a
   few hundred ms). The server waits 30 seconds, because a ground search or `/tpm` can take that long.
 - `waypoint`: `op` is `get`, `set` (with `x`, `y`) or `clear`. The reply has `waypoint` with `exists`, `x`, `y`.
 - `look`: `aim` has exactly one of `x,y,z`, `netId`, `spawnId` or `model` (with `radius`, default 30, at most 100).

@@ -16,7 +16,8 @@ local RES = GetCurrentResourceName()
 local U = McpUtil
 
 local MAX_BODY = 256 * 1024
-local RING_SIZE = 2000
+-- Live: a clean restart makes about 28 events, a 2600-line flood lost 629 of a 2000-slot ring.
+local RING_SIZE = 5000
 local BODY_TIMEOUT_MS = 5000
 local FAIL_LIMIT = 10          -- wrong tokens within FAIL_WINDOW_SEC start a lock
 local FAIL_WINDOW_SEC = 60
@@ -580,7 +581,7 @@ H.GET['/ping'] = function(ctx)
     if st.locked then security.lockReason = st.reason end
     ctx.ok({
         bridge = 'mcp_bridge', version = 2, serverTime = nowMs(), players = listPlayers(), security = security,
-        features = { 'input', 'player', 'world' },
+        features = { 'input', 'player', 'world', 'canary' },
         framework = McpFramework.detect(),
     })
 end
@@ -1111,6 +1112,50 @@ H.POST['/command'] = function(ctx, body)
         captures[sinkId] = nil
         ctx.ok({ output = sink })
     end)
+end
+
+-- canary --------------------------------------------------------------------
+-- The MCP server proves that the console channel carries warnings and errors by asking for a few fixed lines and
+-- looking for them in the event ring and in fxserver.log. The route prints nothing else: the text is fixed, only the
+-- 16 hex characters of the nonce come from the caller. Token and dev gate checks run before it, and it is rate limited.
+
+-- Every MCP session sends one canary at its first restart. The limit is a rolling hour, so a busy day of short
+-- sessions refills by itself and needs no bridge restart.
+local CANARY_MIN_GAP_S = 10
+local CANARY_WINDOW_S = 3600
+local CANARY_MAX_PER_WINDOW = 30
+local canaryLast = 0
+local canaryStamps = {}
+
+H.POST['/canary'] = function(ctx, body)
+    if not requireDev(ctx, false) then return end
+    local nonce = body.nonce
+    if type(nonce) ~= 'string' or not nonce:match('^%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x$') then
+        return ctx.fail('bad_request', 'nonce must be 16 hex characters')
+    end
+    nonce = nonce:lower()
+    local now = os.time()
+    local kept = {}
+    for _, t in ipairs(canaryStamps) do
+        if now - t < CANARY_WINDOW_S then kept[#kept + 1] = t end
+    end
+    canaryStamps = kept
+    if #canaryStamps >= CANARY_MAX_PER_WINDOW then
+        return ctx.fail('rate_limited', 'canary limit of ' .. CANARY_MAX_PER_WINDOW .. ' per hour reached', nil,
+            { retryAfterSec = math.max(1, CANARY_WINDOW_S - (now - canaryStamps[1])) })
+    end
+    if canaryLast ~= 0 and now - canaryLast < CANARY_MIN_GAP_S then
+        return ctx.fail('rate_limited', 'canary lines are printed at most once per ' .. CANARY_MIN_GAP_S .. ' seconds', nil,
+            { retryAfterSec = CANARY_MIN_GAP_S - (now - canaryLast) })
+    end
+    canaryLast = now
+    canaryStamps[#canaryStamps + 1] = now
+    local note = ' (printed by the MCP server canary check, not a real %s)'
+    print(('^3Warning: MCP-CANARY %s warn-1' .. note):format(nonce, 'warning'))
+    print(('^3Warning: MCP-CANARY %s warn-2' .. note):format(nonce, 'warning'))
+    print(('^1SCRIPT ERROR: @%s/canary.lua:1: MCP-CANARY %s error-1' .. note):format(RES, nonce, 'error'))
+    print(('^1SCRIPT ERROR: @%s/canary.lua:2: MCP-CANARY %s error-2' .. note):format(RES, nonce, 'error'))
+    ctx.ok({ printed = 4 })
 end
 
 -- input ---------------------------------------------------------------------

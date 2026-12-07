@@ -4,6 +4,8 @@ import { networkInterfaces } from 'node:os';
 import { BridgeError } from './errors.js';
 import type {
   BridgeClientOptions,
+  BridgeCanaryRequest,
+  BridgeCanaryResponse,
   BridgeCommandRequest,
   BridgeCommandResponse,
   BridgeEvent,
@@ -276,6 +278,11 @@ export class BridgeClient {
 
   player(req: BridgePlayerRequest): Promise<BridgePlayerResponse> {
     return this.request<BridgePlayerResponse>('POST', '/player', req, this.timeoutMs);
+  }
+
+  /** POST /canary: the bridge prints its fixed, marked canary lines (see canary.ts). Dev gate and token apply. */
+  canary(req: BridgeCanaryRequest): Promise<BridgeCanaryResponse> {
+    return this.request<BridgeCanaryResponse>('POST', '/canary', req, this.timeoutMs);
   }
 
   command(req: BridgeCommandRequest): Promise<BridgeCommandResponse> {

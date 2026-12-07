@@ -364,7 +364,9 @@ export async function teleportAction(ctx: AppContext, a: TeleportArgs): Promise<
   const notes: string[] = [];
   notes.push(arrived ? `ARRIVED${distance !== undefined ? ` (distance ${distance} m)` : ''}` : `NOT_ARRIVED${distance !== undefined ? ` (distance ${distance} m from the goal)` : ''}`);
   const drift = typeof tp['drift'] === 'number' ? tp['drift'] : undefined;
-  if (drift !== undefined && drift >= 2) {
+  if (tp['falling'] === true) {
+    notes.push('the player fell through the map after the teleport (the z is below the ground or has no collision under it), so the bridge put the player back where the teleport started. Leave z out to find the ground');
+  } else if (drift !== undefined && drift >= 2) {
     notes.push(
       `the player moved ${Math.round(drift * 10) / 10} m in the half second after the teleport: the point is probably inside a building or under a surface (the game pushes the ped out), or a script moved the player. Pick a point on open ground, or leave z out to find the ground`,
     );
@@ -384,6 +386,7 @@ export async function teleportAction(ctx: AppContext, a: TeleportArgs): Promise<
       to: goalText,
       method,
       arrived,
+      ...(tp['falling'] === true ? { falling: true } : {}),
       ...(distance !== undefined ? { distance } : {}),
       ...(fellBack ? { fallbackFrom: 'command' } : {}),
       ...(skipped !== undefined ? { commandSkipped: skipped } : {}),
@@ -572,4 +575,110 @@ export async function targetAction(ctx: AppContext, a: TargetArgs): Promise<Acti
     playerData: { option: run.clicked.label, offered: run.offered, aim, success: run.open['success'] },
     notes: [...run.notes, ...(run.clicked.report.notes ?? [])],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Shared by the tools and run_scenario: x,y,z or coords, look_at, waypoint, world list
+// ---------------------------------------------------------------------------
+
+type PosArgs = { x?: number | undefined; y?: number | undefined; z?: number | undefined; coords?: string | undefined };
+
+/** x,y,z or a coords string. Returns what is given, never throws for a missing point. */
+export function readPoint(a: PosArgs): { x?: number; y?: number; z?: number; heading?: number } | undefined {
+  if (a.coords !== undefined) {
+    if (a.x !== undefined || a.y !== undefined || a.z !== undefined) throw new FivemMcpError('BAD_ARGS', 'give x,y,z or coords, not both');
+    return parseCoords(a.coords);
+  }
+  if (a.x === undefined && a.y === undefined && a.z === undefined) return undefined;
+  if (a.x === undefined || a.y === undefined || a.z === undefined) throw new FivemMcpError('BAD_ARGS', 'x, y and z go together');
+  return { x: a.x, y: a.y, z: a.z };
+}
+
+export interface LookAtArgs extends AimArgs {
+  offsetZ?: number | undefined;
+  turnPed?: boolean | undefined;
+  player?: number | undefined;
+}
+
+export interface LookAtResult {
+  aimed: boolean;
+  hit: boolean;
+  hitIsTarget: boolean;
+  /** What the client reported: untrusted. */
+  data: Record<string, unknown>;
+  /** Set when the direction is right but the camera stops at its pitch limit. */
+  pitchNote?: string;
+}
+
+/** The look_at tool without its formatting: aims the camera and reads back whether the ray hits. */
+export async function lookAtAction(ctx: AppContext, a: LookAtArgs): Promise<LookAtResult> {
+  const aim = buildAim(a, true)!;
+  const ping = await requireDevStrict(ctx);
+  requireWorldFeature(ping);
+  const r = await ctx.bridge.world({
+    action: 'look',
+    aim,
+    ...(a.offsetZ !== undefined ? { offsetZ: a.offsetZ } : {}),
+    ...(a.turnPed !== undefined ? { turnPed: a.turnPed } : {}),
+    ...(a.player !== undefined ? { player: a.player } : {}),
+  });
+  const data = asRecord(r.data['aim']);
+  const out: LookAtResult = { aimed: data['aimed'] === true, hit: data['hit'] === true, hitIsTarget: data['hitIsTarget'] === true, data };
+  const ye = typeof data['yawError'] === 'number' ? Math.abs(data['yawError']) : undefined;
+  const pe = typeof data['pitchError'] === 'number' ? Math.abs(data['pitchError']) : undefined;
+  if (!out.aimed && ye !== undefined && pe !== undefined && ye < 1.5 && pe >= 1.5) {
+    out.pitchNote =
+      'the direction is right but the gameplay camera stops at its pitch limit, so it cannot tilt far enough to that point. Stand farther away (teleport) or aim at an entity';
+  }
+  return out;
+}
+
+export interface WaypointArgs {
+  x?: number | undefined;
+  y?: number | undefined;
+  clear?: boolean | undefined;
+  player?: number | undefined;
+}
+
+/** The set_waypoint tool without its formatting. */
+export async function waypointAction(ctx: AppContext, a: WaypointArgs): Promise<{ op: 'set' | 'clear' | 'get'; waypoint: Record<string, unknown> }> {
+  if ((a.x === undefined) !== (a.y === undefined)) throw new FivemMcpError('BAD_ARGS', 'x and y go together');
+  if (a.clear === true && a.x !== undefined) throw new FivemMcpError('BAD_ARGS', 'give x,y or clear, not both');
+  const op = a.clear === true ? 'clear' : a.x !== undefined ? 'set' : 'get';
+  const r = await callWorld(ctx, {
+    action: 'waypoint',
+    op,
+    ...(a.x !== undefined && a.y !== undefined ? { x: a.x, y: a.y } : {}),
+    ...(a.player !== undefined ? { player: a.player } : {}),
+  });
+  return { op, waypoint: asRecord(r.data['waypoint']) };
+}
+
+export interface WorldListArgs extends PosArgs {
+  radius?: number | undefined;
+  types?: ('object' | 'ped' | 'vehicle')[] | undefined;
+  models?: (string | number)[] | undefined;
+  limit?: number | undefined;
+  includePlayers?: boolean | undefined;
+  player?: number | undefined;
+}
+
+/** The world list action without its formatting. Rows come from the game: untrusted. */
+export async function worldListAction(ctx: AppContext, a: WorldListArgs): Promise<{ rows: unknown[]; total: number; radius: number }> {
+  const pt = readPoint(a);
+  if (pt && pt.z === undefined) throw new FivemMcpError('BAD_ARGS', 'a list centre needs x, y and z');
+  const req: BridgeWorldRequest = {
+    action: 'list',
+    ...(pt ? { x: pt.x!, y: pt.y!, z: pt.z! } : {}),
+    ...(a.radius !== undefined ? { radius: a.radius } : {}),
+    ...(a.types !== undefined ? { types: a.types } : {}),
+    ...(a.models !== undefined ? { models: a.models } : {}),
+    ...(a.limit !== undefined ? { limit: a.limit } : {}),
+    ...(a.includePlayers !== undefined ? { includePlayers: a.includePlayers } : {}),
+    ...(a.player !== undefined ? { player: a.player } : {}),
+  };
+  const r = await callWorld(ctx, req);
+  const rows = Array.isArray(r.data['entities']) ? (r.data['entities'] as unknown[]) : [];
+  const total = typeof r.data['total'] === 'number' ? r.data['total'] : rows.length;
+  return { rows, total, radius: a.radius ?? 20 };
 }

@@ -414,6 +414,35 @@ HANDLERS.teleport = function(spec, out)
     -- Read again after half a second: a point inside a building or under a surface makes the game push the ped out
     -- (live test: 11 to 30 m up), and a script may move the player right after the teleport.
     Wait(500)
+    -- A z below the ground (or with no collision under it) lets the ped fall through the map. Live: "arrived" with
+    -- distance 0.98 while z went 28, 9, -21, -63. Still going down fast after half a second: watch up to 1.5 s, and a
+    -- drop of more than 6 m is a fall (a legitimate drop of 2 m lands within 0.7 s). Then put the player back.
+    local falling = false
+    do
+        local veh2 = GetVehiclePedIsIn(PlayerPedId(), false)
+        local ent2 = veh2 ~= 0 and veh2 or PlayerPedId()
+        local v = GetEntityVelocity(ent2)
+        local t4 = GetGameTimer() + 1000
+        while v and v.z < -3.0 and GetGameTimer() < t4 do
+            Wait(100)
+            if to.z - GetEntityCoords(ent2).z > 6.0 then
+                falling = true
+                break
+            end
+            v = GetEntityVelocity(ent2)
+        end
+        if not falling and to.z - GetEntityCoords(ent2).z > 6.0 then falling = true end
+        if falling then
+            FreezeEntityPosition(ent2, true)
+            SetEntityVelocity(ent2, 0.0, 0.0, 0.0)
+            SetEntityCoords(ent2, from.x, from.y, from.z, false, false, false, false)
+            RequestCollisionAtCoord(from.x, from.y, from.z)
+            local t5 = GetGameTimer() + 2000
+            while not nt(HasCollisionLoadedAroundEntity(ent2)) and GetGameTimer() < t5 do Wait(10) end
+            FreezeEntityPosition(ent2, false)
+            Wait(0)
+        end
+    end
     local settled = GetEntityCoords(PlayerPedId())
     local drift = isWp and dist2(settled, to.x, to.y) or dist3(settled, to)
     out.teleport = {
@@ -426,7 +455,8 @@ HANDLERS.teleport = function(spec, out)
         distance = distance,
         settled = vec(settled),
         drift = drift,
-        arrived = distance < (isWp and 3.0 or 2.0) and drift < 2.0,
+        arrived = not falling and distance < (isWp and 3.0 or 2.0) and drift < 2.0,
+        falling = falling or nil,
         groundFound = found,
         inVehicle = GetVehiclePedIsIn(ped2, false) ~= 0,
         keptVehicle = kept == true,

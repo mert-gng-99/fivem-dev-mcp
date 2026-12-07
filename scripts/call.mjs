@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const a = process.argv.slice(2);
 const calls = a.length === 1 ? JSON.parse(a[0]) : [[a[0], JSON.parse(a[1] ?? '{}')]];
-const child = spawn(process.execPath, [join(root, 'dist', 'index.js')], { stdio: ['pipe', 'pipe', 'inherit'] });
+const child = spawn(process.execPath, [join(root, 'dist', 'index.js')], { stdio: ['pipe', 'pipe', 'inherit'], env: { ...process.env, FIVEM_DEVCON: 'off' } });
 let buf = '';
 const waiting = new Map();
 child.stdout.on('data', (d) => {
@@ -41,7 +41,7 @@ try {
     const args = JSON.parse(JSON.stringify(raw ?? {}), (_k, v) => (v === '$snapshotId' && snapshotId ? snapshotId : v));
     const r = await request('tools/call', { name, arguments: args });
     const text = r.result?.content?.map((c) => c.text).join('\n') ?? JSON.stringify(r.error);
-    snapshotId = /"snapshotId": "([0-9a-f]{12})"/.exec(text ?? '')?.[1] ?? snapshotId;
+    snapshotId = /"snapshotId":\s*"([0-9a-f]{12})"/.exec(text ?? '')?.[1] ?? snapshotId;
     console.log(`\n=== ${name} ${JSON.stringify(args)} isError=${r.result?.isError ?? false} (${Date.now() - t0}ms)\n${text}`);
   }
 } finally {

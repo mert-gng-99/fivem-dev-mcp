@@ -1,5 +1,6 @@
 // EventHub: one stream over fxserver.log, the F8 console (devcon, else the client log file) and the bridge.
 import type { BridgeClient } from './bridge.js';
+import { isCanary } from './canary.js';
 import { toLogEvent } from './bridge.js';
 import type { ClientLogTail } from './clientLog.js';
 import type { DevconClient } from './devcon.js';
@@ -37,6 +38,8 @@ export interface HubReadOptions extends ReadOptions {
   dedup?: boolean;
   /** Server/bridge lifecycle dedup only. Default: same as dedup. */
   dedupServer?: boolean;
+  /** Keep the bridge's canary lines. Only the canary check sets this: every other reader never sees them. */
+  keepCanary?: boolean;
 }
 
 export interface HubReadResult {
@@ -45,6 +48,11 @@ export interface HubReadResult {
   cursor: Cursor;
   hasMore: boolean;
   skipped: number;
+  /**
+   * Bridge events lost because the bridge's ring buffer (5000 events) was overwritten before they were read. Part of
+   * `skipped`. Lines in that gap, errors included, were never seen.
+   */
+  bridgeDropped?: number;
   notes: string[];
   channels: ChannelState;
 }
@@ -159,6 +167,7 @@ export class EventHub {
     const channels: ChannelState = { server: false, client: 'none', bridge: false };
     let hasMore = false;
     let skipped = 0;
+    let bridgeDropped = 0;
     const groups: HubEvent[][] = [];
 
     // --- server (fxserver.log)
@@ -191,6 +200,7 @@ export class EventHub {
         channels.bridge = true;
         hasMore ||= evs.hasMore;
         skipped += evs.skipped;
+        bridgeDropped += evs.skipped;
         groups.push(evs.events);
       } catch (e) {
         if (sources.includes('bridge')) notes.push(`bridge: ${(e as Error).message}`);
@@ -207,7 +217,8 @@ export class EventHub {
       groups.push(r.events);
     }
 
-    return { events: groups.flat(), next: encodeCursor(cursor), cursor, hasMore, skipped, notes, channels };
+    const all = opts.keepCanary ? groups.flat() : groups.flat().filter((e) => !isCanary(e));
+    return { events: all, next: encodeCursor(cursor), cursor, hasMore, skipped, ...(bridgeDropped > 0 ? { bridgeDropped } : {}), notes, channels };
   }
 
   private async readBridge(

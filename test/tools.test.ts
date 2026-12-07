@@ -46,12 +46,13 @@ describe('explainError', () => {
     expect(explainError(new BridgeError('REMOTE', 'x', { remoteCode: 'player_required' }), config)).toMatch(/player/);
     expect(explainError(new BridgeError('REMOTE', 'pass "player" (server id); online players: 0', { remoteCode: 'player_required' }), config)).toMatch(/No player is online/);
     expect(explainError(new BridgeError('REMOTE', 'pass "player" (server id); online players: 3', { remoteCode: 'player_required' }), config)).toMatch(/More than one/);
-    expect(explainError(new DevconError('NOT_CONNECTED', 'x'), config)).toMatch(/launch_client/);
+    expect(explainError(new DevconError('NOT_CONNECTED', 'x'), config)).toMatch(/not used.*bridge.*lazy/s);
+    expect(explainError(new DevconError('NOT_CONNECTED', 'no player in game'), config)).toMatch(/Reason: no player in game/);
   });
 });
 
 describe('createServer', () => {
-  it('registers the 25 tools', () => {
+  it('registers the 28 tools', () => {
     const server = createServer(createContext(config));
     const names = Object.keys((server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools).sort();
     expect(names).toEqual(
@@ -81,6 +82,9 @@ describe('createServer', () => {
         'look_at',
         'world',
         'target',
+        'run_scenario',
+        'save_scenario',
+        'list_scenarios',
       ].sort(),
     );
   });

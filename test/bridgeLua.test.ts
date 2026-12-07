@@ -431,7 +431,7 @@ describe('mcp_bridge Lua sources', () => {
 
     it('ping reports the framework and the player feature', () => {
       expect(main).toContain('McpFramework.detect()');
-      expect(main).toContain("features = { 'input', 'player', 'world' }");
+      expect(main).toContain("features = { 'input', 'player', 'world', 'canary' }");
       expect(main).not.toContain('qb_state');
       expect(main).toContain('mcp_bridge_framework');
       expect(main.split('\n')[5]).toContain('player actions');

@@ -126,10 +126,41 @@ const SIDE_EFFECT = new Set(['stop', 'start', 'restart', 'ensure', 'quit']);
 /** refresh rescans every resource folder: slow on big servers. */
 const SLOW_RCON_MS = 15000;
 
+/** FXServer's answer when a resource calls ExecuteCommand for a command its ace does not allow. */
+const ACCESS_DENIED = /Access denied for command/i;
+/** Verbs the server refused to the bridge in this process. */
+const bridgeDenied = new Set<string>();
+export function resetBridgeDenied(): void {
+  bridgeDenied.clear();
+}
+
 /** Runs one console command. Throws an Error whose message covers both channels when neither works. */
-export async function runConsole(ctx: AppContext, command: string, captureMs = 500): Promise<ConsoleResult> {
+export async function runConsole(ctx: AppContext, command: string, captureMs = 500, avoidRconWait = false): Promise<ConsoleResult> {
   let rconErr: unknown;
   const verb = tokenizeConsole(command)[0]?.[0] ?? '';
+  // RCON allows 5 quick commands, then 1 every 5 s. Live, quick failing restarts (refresh and ensure each) used them up
+  // and the next restart spent 9 s in the queue. When RCON would have to wait, the bridge runs the command at once.
+  // The server must allow the bridge resource to run the command (ace command.<verb>). Live, it did not ("Access denied
+  // for command ensure"), and the start never came: then RCON is used and the bridge is not asked again.
+  if (avoidRconWait && ctx.config.bridgeToken && !bridgeDenied.has(verb) && (ctx.rcon as { readyNow?: () => boolean }).readyNow?.() === false) {
+    try {
+      const r = await ctx.bridge.command({ command, captureMs });
+      const output = r.output.join('\n');
+      if (!ACCESS_DENIED.test(output)) {
+        return { via: 'bridge', output, fallbackReason: 'RCON was rate limited (5 quick commands, then 1 every 5 s), the bridge ran it without waiting' };
+      }
+      bridgeDenied.add(verb);
+    } catch (e) {
+      const sideEffect = tokenizeConsole(command).some((t) => SIDE_EFFECT.has(t[0] ?? ''));
+      // Refused or not reachable: nothing ran, so RCON may still send it. Anything else may have run: never twice.
+      const notRun =
+        e instanceof BridgeError &&
+        (['UNREACHABLE', 'NOT_STARTED', 'NOT_CONFIGURED', 'UNAUTHORIZED', 'FORBIDDEN'].includes(e.code) || (e.code === 'REMOTE' && e.remoteCode !== 'timeout' && e.remoteCode !== 'internal'));
+      if (!notRun && sideEffect) {
+        return { via: 'bridge', output: '', note: `the bridge did not answer "${command}" in time; it was not re-sent through RCON (it may still be running)` };
+      }
+    }
+  }
   try {
     return { via: 'rcon', output: await ctx.rcon.send(command, verb === 'refresh' ? { timeoutMs: SLOW_RCON_MS } : {}) };
   } catch (e) {
@@ -144,8 +175,16 @@ export async function runConsole(ctx: AppContext, command: string, captureMs = 5
   }
   try {
     const r = await ctx.bridge.command({ command, captureMs });
-    return { via: 'bridge', output: r.output.join('\n'), fallbackReason: explainError(rconErr, ctx.config) };
+    const output = r.output.join('\n');
+    if (ACCESS_DENIED.test(output)) {
+      throw new FivemMcpError(
+        'NO_CHANNEL',
+        `RCON could not run "${command}" (${explainError(rconErr, ctx.config)}) and the server does not allow the bridge resource to run it (ace command.${verb}). Fix RCON or add the ace.`,
+      );
+    }
+    return { via: 'bridge', output, fallbackReason: explainError(rconErr, ctx.config) };
   } catch (e) {
+    if (e instanceof FivemMcpError && e.code === 'NO_CHANNEL') throw e;
     if (e instanceof BridgeError && e.code === 'REMOTE') throw e;
     const both =
       `Neither RCON nor the bridge could run "${command}".\n` +

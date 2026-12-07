@@ -70,6 +70,13 @@ export class RconClient {
     return this.queue.length;
   }
 
+  /** A command sent now would go out at once: nothing queued and a rate-limit token is free. */
+  readyNow(): boolean {
+    if (this.closed || this.running || this.queue.length > 0) return false;
+    this.refill();
+    return this.tokens > 0;
+  }
+
   /** `opts.timeoutMs` overrides the client timeout for slow commands (e.g. refresh on a big server). */
   send(command: string, opts: { timeoutMs?: number } = {}): Promise<string> {
     if (this.closed) return Promise.reject(new RconError('CLOSED', 'RCON client closed'));

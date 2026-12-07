@@ -1,7 +1,8 @@
-// Wires every module from one Config. No sockets are opened until a tool runs (devcon starts in index.ts).
+// Wires every module from one Config. No sockets are opened until a tool runs (the F8 socket stays off unless devcon is lazy and a tool asks).
 import { BridgeClient } from './bridge.js';
 import { ClientLogTail } from './clientLog.js';
 import { DevconClient } from './devcon.js';
+import { DevconGate } from './devconGate.js';
 import { EventHub } from './events.js';
 import { NativeIndex } from './natives.js';
 import { NuiDevtools } from './nui.js';
@@ -17,6 +18,8 @@ export interface AppContext {
   rcon: RconClient;
   bridge: BridgeClient;
   devcon: DevconClient;
+  /** Decides whether the F8 socket may be used at all. Mode off (default): never. */
+  devconGate: DevconGate;
   serverLog: ServerLogTail;
   clientLog: ClientLogTail;
   resources: ResourceIndex;
@@ -37,6 +40,7 @@ export interface ContextOverrides {
   fetchImpl?: typeof fetch;
   rconTimeoutMs?: number;
   devcon?: DevconClient;
+  devconGate?: DevconGate;
   osInput?: OsInput;
   nuiFactory?: () => NuiDevtools;
 }
@@ -57,14 +61,18 @@ export function createContext(config: Config, o: ContextOverrides = {}): AppCont
     // Without an override the bridge uses plainHttpFetch: global fetch adds Sec-Fetch-Mode, which the bridge refuses.
     ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
   });
-  const devcon = o.devcon ?? new DevconClient({ host: '127.0.0.1', ports: config.devconPorts });
+  const devcon = o.devcon ?? new DevconClient({ host: '127.0.0.1', ports: config.devconPorts, reconnect: false });
   const serverLog = new ServerLogTail({ logPath: config.fxserverLogPath });
   const clientLog = new ClientLogTail({ logDir: config.clientLogDir });
+  const devconGate =
+    o.devconGate ??
+    new DevconGate({ config, devcon, clientLog, ping: () => bridge.ping(), stateDir: config.devconStateDir });
   return {
     config,
     rcon,
     bridge,
     devcon,
+    devconGate,
     serverLog,
     clientLog,
     resources: new ResourceIndex({ resourcesDir: config.resourcesDir }),
@@ -97,7 +105,7 @@ export async function openUrlDefault(url: string, spawnImpl?: SpawnLike): Promis
 }
 
 export async function disposeContext(ctx: AppContext): Promise<void> {
-  await ctx.devcon.stop().catch(() => undefined);
+  await ctx.devconGate.dispose().catch(() => undefined);
   await ctx.rcon.close().catch(() => undefined);
   ctx.osInput.dispose();
 }

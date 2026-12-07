@@ -4,6 +4,8 @@ import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import type { z } from 'zod/v4';
 import type { AppContext } from '../context.js';
 import { explainError } from '../explain.js';
+import { collectLate, LEDGER_TOOLS, runInToolCall, takeLate } from '../lateErrors.js';
+import type { LateEntry } from '../lateErrors.js';
 import type { Issue } from '../restart.js';
 import type { LogEvent } from '../types.js';
 import { logErr, redactSecrets, sanitizeUntrusted } from '../util.js';
@@ -63,15 +65,55 @@ export function defineTool<S extends z.ZodObject>(
     },
     (async (args: unknown) => {
       let result: CallToolResult;
+      let late: string | undefined;
       try {
-        result = await handler(args as z.infer<S>);
+        result = await runInToolCall(name, async () => {
+          // Errors that arrived after an earlier verdict go first, collected before this call acts.
+          if (LEDGER_TOOLS.has(name)) late = await lateErrorsText(ctx).catch(() => undefined);
+          return handler(args as z.infer<S>);
+        });
       } catch (e) {
         logErr(`${name} failed:`, e instanceof Error ? e.message : String(e));
         result = fail(explainError(e, ctx.config));
       }
-      return redactResult(result, ctx);
+      return redactResult(late ? prependText(result, late) : result, ctx);
     }) as never,
   );
+}
+
+/** Puts `text` in front of the first text part of a result. */
+function prependText(r: CallToolResult, text: string): CallToolResult {
+  const i = r.content.findIndex((c) => c.type === 'text');
+  if (i < 0) return { ...r, content: [{ type: 'text', text }, ...r.content] };
+  const content = r.content.map((c, k) => (k === i && c.type === 'text' ? { ...c, text: `${text}\n\n${c.text}` } : c));
+  return { ...r, content };
+}
+
+function lateHeading(e: LateEntry, now: number): string {
+  const ago = Math.max(0, Math.round((now - e.verdictAt) / 1000));
+  const what = e.errors.length > 0 ? `${e.total} error(s) arrived after it returned` : 'no error could be shown';
+  return `Earlier call: ${sanitizeUntrusted(e.label, 80)} (verdict ${sanitizeUntrusted(e.verdict, 20)}, returned ${ago} s ago): ${what}.`;
+}
+
+/** The ledger as text for the top of a result, or undefined when it holds nothing. Reading it empties it. */
+export async function lateErrorsText(ctx: AppContext, now = Date.now()): Promise<string | undefined> {
+  await collectLate(ctx, now);
+  const entries = takeLate(ctx);
+  if (entries.length === 0) return undefined;
+  const out = [
+    'LATE ERRORS from earlier calls. These reached the logs after those calls had already returned their verdict, so they are not part of the result of this call. Read them first.',
+  ];
+  for (const e of entries) {
+    out.push(lateHeading(e, now));
+    if (e.errors.length > 0) out.push(untrustedBlock(`late errors of ${e.resource === '*' ? 'any resource' : e.resource}`, formatIssues(e.errors), 2200));
+    if (e.omitted > 0) out.push(`${e.omitted} more late error(s) were left out to keep the output small. Use read_server_log to see them.`);
+    if (e.overflow > 0) {
+      out.push(
+        `Bridge event buffer overflow: ${e.overflow} event(s) were lost before they could be read, so late errors in them were not seen. Read fxserver.log with read_server_log to cover them.`,
+      );
+    }
+  }
+  return out.join('\n');
 }
 
 /** Every text part leaves through here: configured secrets and well-known key formats are masked. */

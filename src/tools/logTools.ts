@@ -4,7 +4,7 @@ import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod/v4';
 import type { AppContext } from '../context.js';
 import { FivemMcpError } from '../errors.js';
-import type { HubEvent, HubReadResult } from '../events.js';
+import type { EventHub, HubEvent, HubReadResult } from '../events.js';
 import { ORDERING_NOTE } from '../events.js';
 import type { Cursor, LogSource } from '../types.js';
 import { decodeCursor, sleep } from '../util.js';
@@ -102,6 +102,47 @@ function render(r: HubReadResult, extra: string[] = []): string {
   return lines.join('\n');
 }
 
+export interface WaitLogOptions {
+  pattern: string;
+  regex?: boolean;
+  sources?: LogSource[];
+  resource?: string;
+  minLevel?: 'info' | 'warn' | 'error';
+  timeoutMs: number;
+  /** Start reading here. Default: "now". */
+  cursor?: Cursor;
+  /** Which hub to read. Default ctx.hub. run_scenario passes one of its own so twin matching of the foreground stays whole. */
+  hub?: Pick<EventHub, 'mark' | 'read'>;
+}
+
+/** The wait_for_log tool without its formatting: polls until a line matches `pattern` or the timeout passes. */
+export async function waitForLogAction(ctx: AppContext, o: WaitLogOptions): Promise<{ hits: HubEvent[]; last: HubReadResult | undefined; cursor: Cursor }> {
+  const re = compileLogPattern(o.pattern, o.regex ?? false);
+  const sources = o.sources ?? (['server', 'client', 'bridge'] as LogSource[]);
+  const hub = o.hub ?? ctx.hub;
+  let cursor: Cursor = o.cursor ?? (await hub.mark());
+  const deadline = Date.now() + o.timeoutMs;
+  let last: HubReadResult | undefined;
+  for (;;) {
+    last = await hub.read(cursor, {
+      sources,
+      limit: 1000,
+      // Bridge console lines arrive instantly; the file copy is the authoritative one when both exist.
+      bridgeConsole: sources.includes('server') ? 'auto' : 'exclude',
+      ...(o.resource ? { resource: o.resource } : {}),
+      ...(o.minLevel ? { minLevel: o.minLevel } : {}),
+    });
+    cursor = last.cursor;
+    const hits: HubEvent[] = last.events.filter((e) => re.test(e.text.slice(0, 2000)) || (e.trace ?? []).some((t) => re.test(t.slice(0, 2000))));
+    if (hits.length > 0) return { hits, last, cursor };
+    // Deadline first: a flooding log keeps hasMore true on every read.
+    if (Date.now() >= deadline) break;
+    if (last.hasMore) continue;
+    await sleep(400);
+  }
+  return { hits: [], last, cursor };
+}
+
 export function registerLogTools(server: McpServer, ctx: AppContext): void {
   defineTool(
     server,
@@ -135,12 +176,18 @@ export function registerLogTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Read client F8 console',
       description:
-        'Reads the game client F8 console: live via the devcon port when the game runs, else the newest CitizenFX client ' +
-        'log file. Use to see client script errors and prints. Duplicates between the two are removed.' + UNTRUSTED_WARNING,
-      input: z.object(filters),
+        'Reads the game client F8 console. The default source is the newest CitizenFX client log file, which the game writes live. ' +
+        'live:true asks for the F8 socket (devcon) and only works when devcon is set to lazy. ' +
+        'Use to see client script errors and prints.' + UNTRUSTED_WARNING,
+      input: z.object({ ...filters, live: z.boolean().optional().describe('Ask for the F8 socket. Only works in devcon lazy mode, else the client log is used') }),
       readOnly: true,
     },
     async (a) => {
+      let liveNote = '';
+      if (a.live) {
+        const g = await ctx.devconGate.check('read_client_console');
+        if (!g.ok) liveNote = `live F8 socket not used: ${g.reason ?? 'not available'}. Reading the client log file.\n`;
+      }
       const r = await ctx.hub.read(parseCursor(a.since_cursor), {
         sources: ['client'],
         ...(a.limit ? { limit: a.limit } : {}),
@@ -148,7 +195,7 @@ export function registerLogTools(server: McpServer, ctx: AppContext): void {
         ...(a.resource ? { resource: a.resource } : {}),
         ...(a.grep ? { grep: a.grep } : {}),
       });
-      return ok(render(r));
+      return ok(liveNote + render(r));
     },
   );
 
@@ -177,29 +224,18 @@ export function registerLogTools(server: McpServer, ctx: AppContext): void {
       readOnly: true,
     },
     async (a) => {
-      const re = compileLogPattern(a.pattern, a.regex ?? false);
-      const sources = (a.sources ?? ['server', 'client', 'bridge']) as LogSource[];
-      let cursor: Cursor = a.since_cursor ? parseCursor(a.since_cursor) : await ctx.hub.mark();
-      const deadline = Date.now() + (a.timeoutMs ?? 15000);
-      let last: HubReadResult | undefined;
-      for (;;) {
-        last = await ctx.hub.read(cursor, {
-          sources,
-          limit: 1000,
-          // Bridge console lines arrive instantly; the file copy is the authoritative one when both exist.
-          bridgeConsole: sources.includes('server') ? 'auto' : 'exclude',
-          ...(a.resource ? { resource: a.resource } : {}),
-          ...(a.min_level ? { minLevel: a.min_level } : {}),
-        });
-        cursor = last.cursor;
-        const hits: HubEvent[] = last.events.filter((e) => re.test(e.text.slice(0, 2000)) || (e.trace ?? []).some((t) => re.test(t.slice(0, 2000))));
-        if (hits.length > 0) {
-          return ok(`MATCH (${hits.length})\n${formatEvents(hits.slice(0, 20))}\n\nnext_cursor: ${last.next}`);
-        }
-        // Deadline first: a flooding log keeps hasMore true on every read.
-        if (Date.now() >= deadline) break;
-        if (last.hasMore) continue;
-        await sleep(400);
+      const w = await waitForLogAction(ctx, {
+        pattern: a.pattern,
+        regex: a.regex ?? false,
+        ...(a.sources ? { sources: a.sources as LogSource[] } : {}),
+        ...(a.resource ? { resource: a.resource } : {}),
+        ...(a.min_level ? { minLevel: a.min_level } : {}),
+        timeoutMs: a.timeoutMs ?? 15000,
+        ...(a.since_cursor ? { cursor: parseCursor(a.since_cursor) } : {}),
+      });
+      const last = w.last;
+      if (w.hits.length > 0) {
+        return ok(`MATCH (${w.hits.length})\n${formatEvents(w.hits.slice(0, 20))}\n\nnext_cursor: ${last?.next ?? ''}`);
       }
       const notes = last?.notes.length ? `\n${last.notes.map((n) => `note: ${n}`).join('\n')}` : '';
       return ok(`TIMEOUT: no line matched "${a.pattern}" within ${a.timeoutMs ?? 15000} ms.\nnext_cursor: ${last?.next ?? ''}${notes}`);

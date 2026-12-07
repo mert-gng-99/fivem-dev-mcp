@@ -710,6 +710,9 @@ describe('N12 annotations', () => {
       look_at: 'plain',
       world: 'destructive',
       target: 'destructive',
+      run_scenario: 'destructive',
+      save_scenario: 'destructive',
+      list_scenarios: 'readOnly',
     });
   });
 });

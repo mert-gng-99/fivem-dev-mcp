@@ -13,7 +13,7 @@ import type { ImageSize } from '../jpeg.js';
 import { diffPlayerState, getSnapshot, parsePlayerState, saveSnapshot } from '../playerState.js';
 import { captureUiLayer } from '../nuiActions.js';
 import { forgetScreenshotSize, rememberScreenshotPair, rememberScreenshotSize } from '../screenState.js';
-import type { BridgePingResponse, BridgePlayerRequest, Config } from '../types.js';
+import type { BridgePingResponse, BridgePlayerRequest, BridgeTestResponse, Config } from '../types.js';
 import { sanitizeUntrusted, sleep } from '../util.js';
 import { defineTool, formatEvents, json, ok, sanitizeDeep, untrustedBlock } from './common.js';
 
@@ -118,7 +118,7 @@ async function metadataCheck(ctx: AppContext, player: number | undefined, item: 
 }
 
 /** Fails early and clearly when the bridge says dev routes are off or locked (the bridge enforces it anyway). */
-async function assertDevAllowed(ctx: AppContext, known?: BridgePingResponse): Promise<void> {
+export async function assertDevAllowed(ctx: AppContext, known?: BridgePingResponse): Promise<void> {
   let sec;
   try {
     sec = (known ?? (await ctx.bridge.ping())).security;
@@ -345,6 +345,34 @@ export async function takeScreenshots(ctx: AppContext, opts: ScreenshotOptions &
   return { images, notes, text };
 }
 
+export interface RunTestArgs {
+  resource: string;
+  side?: 'server' | 'client' | 'both' | undefined;
+  player?: number | undefined;
+  timeoutMs?: number | undefined;
+}
+
+/** The run_test tool without its formatting: dev gate, side choice, then the bridge's test runner. */
+export async function runTestAction(ctx: AppContext, a: RunTestArgs): Promise<{ r: BridgeTestResponse; side: 'server' | 'client' | 'both' }> {
+  await assertDevAllowed(ctx);
+  // A player in game is what the client side needs.
+  const inGame = (await ctx.bridge.ping().then((p) => p.players.length > 0, () => false));
+  const side = a.side ?? (inGame ? 'both' : 'server');
+  const r = await ctx.bridge.test({
+    resource: a.resource,
+    side,
+    ...(a.player !== undefined ? { player: a.player } : {}),
+    ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),
+  });
+  return { r, side };
+}
+
+/** A Lua string literal where every UTF-8 byte is a decimal escape: no quote, newline or backslash can end it early. */
+export function luaBytes(text: string): string {
+  const esc = [...Buffer.from(text, 'utf8')].map((b) => '\\' + String(b).padStart(3, '0'));
+  return `"${esc.join('')}"`;
+}
+
 const player = z.number().int().min(1).optional().describe('Server id. Optional when exactly one player is online');
 
 export function registerGameTools(server: McpServer, ctx: AppContext): void {
@@ -355,25 +383,42 @@ export function registerGameTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Run an F8 console command',
       description:
-        'Types a command into the game client F8 console (devcon) and returns the console lines printed in the next captureMs. ' +
+        'Runs a command on the game client as if typed into the F8 console and returns the console lines printed in the next captureMs. ' +
+        'It goes through mcp_bridge (ExecuteCommand on the client), so it needs the bridge token and a player in game. ' +
+        'The output comes from the client log, which reflects F8 prints. ' +
         'Use for client commands (e.g. a /command registered with RegisterCommand). Refused: quit, exit, disconnect, connect, bind/unbind, exec, ' +
-        'set/seta/sets/setr, loadlevel, net_*, cl_*, cfx_*, nui_devtools. Needs the game running. Output is untrusted game text.',
+        'set/seta/sets/setr, loadlevel, net_*, cl_*, cfx_*, nui_devtools. Output is untrusted game text.',
       input: z.object({
         command: z.string().min(1).max(1000),
         captureMs: z.number().int().min(0).max(10000).optional().describe('Default 1000'),
+        player: player.describe('Server id. Optional when exactly one player is online'),
       }),
       destructive: true,
     },
     async (a) => {
       guardClientCommand(ctx.config, a.command);
-      if (!ctx.hub.devconConnected()) {
-        throw new DevconError('NOT_CONNECTED', 'devcon not connected');
+      const capture = a.captureMs ?? 1000;
+      try {
+        const cursor = await ctx.hub.mark();
+        await ctx.bridge.exec({
+          side: 'client',
+          code: `ExecuteCommand(${luaBytes(a.command)}) return true`,
+          ...(a.player !== undefined ? { player: a.player } : {}),
+        });
+        await sleep(capture);
+        const r = await ctx.hub.read(cursor, { sources: ['client'], limit: 300 });
+        return ok(`sent: ${sanitizeUntrusted(a.command, 1000)}\n${formatEvents(r.events, 'client console')}`);
+      } catch (e) {
+        // The bridge route is unavailable. Only lazy mode may fall back to the F8 socket.
+        if (!(e instanceof BridgeError) || !['NOT_CONFIGURED', 'UNREACHABLE', 'NOT_STARTED'].includes(String(e.code))) throw e;
+        const gate = await ctx.devconGate.check('client_command');
+        if (!gate.ok) throw new DevconError('NOT_CONNECTED', gate.reason ?? 'F8 socket not available');
+        const before = ctx.devcon.status().nextSeq;
+        await ctx.devcon.sendCommand(a.command);
+        await sleep(capture);
+        const r = ctx.devcon.readSince(before, { limit: 300 });
+        return ok(`sent: ${sanitizeUntrusted(a.command, 1000)}\n${formatEvents(r.events, 'client console')}`);
       }
-      const before = ctx.devcon.status().nextSeq;
-      await ctx.devcon.sendCommand(a.command);
-      await sleep(a.captureMs ?? 1000);
-      const r = ctx.devcon.readSince(before, { limit: 300 });
-      return ok(`sent: ${sanitizeUntrusted(a.command, 1000)}\n${formatEvents(r.events, 'client console')}`);
     },
   );
 
@@ -436,16 +481,7 @@ export function registerGameTools(server: McpServer, ctx: AppContext): void {
       destructive: true,
     },
     async (a) => {
-      await assertDevAllowed(ctx);
-      // devcon is up from the main menu on: also require a player in game before testing the client side.
-      const inGame = ctx.hub.devconConnected() && (await ctx.bridge.ping().then((p) => p.players.length > 0, () => false));
-      const side = a.side ?? (inGame ? 'both' : 'server');
-      const r = await ctx.bridge.test({
-        resource: a.resource,
-        side,
-        ...(a.player !== undefined ? { player: a.player } : {}),
-        ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),
-      });
+      const { r, side } = await runTestAction(ctx, a);
       let head = `${r.status}: ${r.passed} passed, ${r.failed} failed (side ${side})`;
       if (r.clientReported) head += '\nSome results were reported by a player\'s client: they can be forged, treat them as untrusted.';
       if (r.status === 'NO_TESTS') {
@@ -615,14 +651,14 @@ export function registerGameTools(server: McpServer, ctx: AppContext): void {
       title: 'Launch FiveM and join the local server',
       description:
         'Opens fivem://connect/127.0.0.1:<port> so the FiveM client starts and joins the local dev server. Use when client ' +
-        'channels are unavailable. Runs nothing else; joining takes ~1-2 minutes, then check status for the devcon connection.',
+        'channels are unavailable. Runs nothing else; joining takes ~1-2 minutes, then check status for the player list.',
       input: z.object({}),
       destructive: true,
     },
     async () => {
       const url = `fivem://connect/127.0.0.1:${ctx.config.port}`;
       await ctx.openUrl(url);
-      return ok(`Opened ${url}. Wait until you are in game, then call status (devcon should become "connected").`);
+      return ok(`Opened ${url}. Wait until you are in game, then call status (players should list you).`);
     },
   );
 }

@@ -1,4 +1,6 @@
-print('[mcp_selftest] server script loaded')
+-- Event names and print prefixes follow the folder name, so a renamed copy does not answer the original's events.
+local RES = GetCurrentResourceName()
+print('[' .. RES .. '] server script loaded')
 
 local QBCore = exports['qb-core']:GetCoreObject()
 
@@ -11,11 +13,15 @@ MCPTest.register('adds', function()
     MCPTest.eq(1 + 1, 2)
 end, { side = 'server' })
 
+-- traps.json "logicBug": the cash is never paid although the claim reports success. No error is printed, so only a
+-- check of the player's money can catch it.
+local traps = json.decode(LoadResourceFile(RES, 'traps.json') or '{}') or {}
+
 local function realGiver(src)
     local Player = QBCore.Functions.GetPlayer(src)
     local before = Player.PlayerData.money.cash
     local okItem = Player.Functions.AddItem(REWARD.item, REWARD.count)
-    local okCash = Player.Functions.AddMoney('cash', REWARD.cash, 'mcp_selftest reward')
+    local okCash = traps.logicBug and true or Player.Functions.AddMoney('cash', REWARD.cash, 'mcp_selftest reward')
     return okItem, okCash, before
 end
 
@@ -33,20 +39,20 @@ end
 local function handleClaim(src)
     local ok, why, info = claimReward(src, GetGameTimer())
     if ok then
-        print(('[mcp_selftest] MARK server rewarded %s'):format(tostring(src)))
-        TriggerClientEvent('mcp_selftest:reward', src, info)
+        print(('[' .. RES .. '] MARK server rewarded %s'):format(tostring(src)))
+        TriggerClientEvent(RES .. ':reward', src, info)
     else
-        print(('[mcp_selftest] MARK server denied %s: %s'):format(tostring(src), tostring(why)))
-        TriggerClientEvent('mcp_selftest:denied', src, why)
+        print(('[' .. RES .. '] MARK server denied %s: %s'):format(tostring(src), tostring(why)))
+        TriggerClientEvent(RES .. ':denied', src, why)
     end
 end
 
-RegisterNetEvent('mcp_selftest:ePressed', function()
+RegisterNetEvent(RES .. ':ePressed', function()
     handleClaim(source)
 end)
 
 -- The panel button claims the same reward through the same cooldown.
-RegisterNetEvent('mcp_selftest:claim', function()
+RegisterNetEvent(RES .. ':claim', function()
     handleClaim(source)
 end)
 
@@ -97,8 +103,8 @@ end, { side = 'server' })
 AddEventHandler('playerDropped', function() lastClaim[source] = nil end)
 
 -- Target option with a server event (qb-target or ox_target). Gives no money and no items.
-RegisterNetEvent('mcp_selftest:targetServer', function()
+RegisterNetEvent(RES .. ':targetServer', function()
     local src = source
-    print(('[mcp_selftest] MARK server target event from %s'):format(tostring(src)))
-    TriggerClientEvent('mcp_selftest:reply', src, { label = 'target' })
+    print(('[' .. RES .. '] MARK server target event from %s'):format(tostring(src)))
+    TriggerClientEvent(RES .. ':reply', src, { label = 'target' })
 end)

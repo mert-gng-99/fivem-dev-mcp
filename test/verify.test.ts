@@ -3,6 +3,7 @@ import type { AppContext } from '../src/context.js';
 import type { HubEvent } from '../src/events.js';
 import { analyzeWindow } from '../src/restart.js';
 import type { ActionReport, UiFrame } from '../src/verify.js';
+import { runInToolCall, sessionOf } from '../src/lateErrors.js';
 import { diffUi, plainLogLines, runVerified } from '../src/verify.js';
 import type { Cursor } from '../src/types.js';
 
@@ -329,5 +330,81 @@ describe('analyzeWindow', () => {
     const dupe = { ...head, via: 'bridge' as const, source: 'bridge' as const };
     const a = await analyzeWindow(ctx, [head, ev('> f (@res/a.lua:3)', { channel: 'script:res' }), dupe], { resource: 'res' });
     expect(a.errors).toHaveLength(1);
+  });
+});
+
+describe('runVerified early error exit, timings and the ledger', () => {
+  const waited = (text: string): number => Number(/"waitedMs": (\d+)/.exec(text)![1]);
+
+  it('an error of the resource under test ends the window after a short grace', async () => {
+    const { ctx, hub } = rig();
+    const out = await runVerified(ctx, { settleMs: 5000, resource: 'res' }, async () => {
+      hub.all.push(err('SCRIPT ERROR: @res/new.lua:5: boom', 'res', { file: '@res/new.lua', line: 5 }));
+      return delivered();
+    }, fast);
+    expect(out.status).toBe('ERRORS');
+    expect(waited(out.text)).toBeGreaterThanOrEqual(450);
+    expect(waited(out.text)).toBeLessThan(1500);
+    expect(out.text).toMatch(/"endedBy": "error"/);
+    expect(out.text).toMatch(/the window ended 500 ms after the first error of res, later lines were not watched/);
+  });
+
+  it('never for warnings, for errors of other resources, or without a resource', async () => {
+    for (const [opts, make] of [
+      [{ resource: 'res' }, () => ev('careful', { level: 'warn', resource: 'res', channel: 'script:res' })],
+      [{ resource: 'res' }, () => err('SCRIPT ERROR: @other/x.lua:1: nope', 'other')],
+      [{}, () => err('SCRIPT ERROR: @res/x.lua:1: nope', 'res')],
+    ] as const) {
+      const { ctx, hub } = rig();
+      const out = await runVerified(ctx, { settleMs: 800, ...opts }, async () => {
+        hub.all.push(make());
+        return delivered();
+      }, fast);
+      expect(waited(out.text)).toBeGreaterThanOrEqual(790);
+      expect(out.text).toMatch(/"endedBy": "settle"/);
+    }
+  });
+
+  it('keeps waitedMs and says how long it was asked to settle', async () => {
+    const { ctx } = rig();
+    const out = await runVerified(ctx, { settleMs: 120 }, async () => delivered(), fast);
+    expect(out.text).toMatch(/"waitedMs": \d+/);
+    expect(out.text).toMatch(/"settleMs": 120/);
+  });
+
+  it('a short expect match still ends the window as before', async () => {
+    const { ctx, hub } = rig();
+    const out = await runVerified(ctx, { settleMs: 5000, expect: 'done' }, async () => {
+      hub.all.push(ev('done'));
+      return delivered();
+    }, fast);
+    expect(out.status).toBe('OK');
+    expect(out.text).toMatch(/"endedBy": "expect"/);
+  });
+
+  it('mentions a bridge ring overflow', async () => {
+    const { ctx, hub } = rig();
+    const read = hub.read;
+    hub.read = async (t: Cursor | string | undefined) => ({ ...((await read(t)) as object), bridgeDropped: 4 });
+    const out = await runVerified(ctx, { settleMs: 30 }, async () => delivered(), fast);
+    expect(out.text).toMatch(/bridge event buffer overflow: \d+ event\(s\) were lost/);
+    // Regression: lost events may hold the error, so the result is not OK.
+    expect(out.status).toBe('INCOMPLETE');
+    expect(out.text).toMatch(/^RESULT INCOMPLETE/);
+  });
+
+  it('records the verdict for the ledger under the tool name and the resource', async () => {
+    const { ctx } = rig();
+    await runInToolCall('press_key', () => runVerified(ctx, { settleMs: 30, resource: 'res' }, async () => delivered(), fast));
+    const w = sessionOf(ctx).watches.get('res');
+    expect(w).toMatchObject({ label: 'press_key res', verdict: 'OK' });
+    await runVerified(ctx, { settleMs: 30 }, async () => delivered(), fast);
+    expect(sessionOf(ctx).watches.get('*')).toMatchObject({ label: 'input tool' });
+  });
+
+  it('records nothing when the input was not delivered', async () => {
+    const { ctx } = rig();
+    await runVerified(ctx, { settleMs: 30, resource: 'res' }, async () => delivered({ delivered: false }), fast);
+    expect(sessionOf(ctx).watches.size).toBe(0);
   });
 });

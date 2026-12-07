@@ -15,6 +15,8 @@ import { BridgeError, FivemMcpError } from './errors.js';
 import { bridgeHasInput, OS_INPUT_HOWTO, OUTDATED_TEXT, probeBridge, requireOs } from './inputBridge.js';
 import type { KeyDef, ModifierName } from './keys.js';
 import { keyDef, MODIFIERS, NUI_KEYS, refuseShortcut } from './keys.js';
+import type { KeyMapping } from './keyMappings.js';
+import { mappingsForKey } from './keyMappings.js';
 import { nuiPressKey } from './nuiActions.js';
 import { sanitizeUntrusted, sleep } from './util.js';
 import type { ActionReport } from './verify.js';
@@ -33,6 +35,8 @@ export interface PressArgs {
   /** Only with via "os": bring the game window to the front first. Default false. */
   bringToFront?: boolean | undefined;
   player?: number | undefined;
+  /** The resource under test: its RegisterKeyMapping calls are checked against a key sent as controls. */
+  resource?: string | undefined;
 }
 
 export const COMMAND_RE = /^\+?[A-Za-z0-9_.:-]{1,64}$/;
@@ -49,19 +53,24 @@ let active: Promise<unknown> | undefined;
 const stamps: number[] = [];
 export const INPUT_PER_SECOND = 5;
 
+/** Waits for a free slot of the 5-per-second limiter and takes it. */
+async function takeSlot(): Promise<void> {
+  for (;;) {
+    const now = Date.now();
+    while (stamps.length > 0 && now - stamps[0]! >= 1000) stamps.shift();
+    if (stamps.length < INPUT_PER_SECOND) {
+      stamps.push(now);
+      return;
+    }
+    await sleep(Math.max(10, 1000 - (now - stamps[0]!) + 5));
+  }
+}
+
 /** Runs `fn` while no other input tool runs (INPUT_BUSY otherwise) and waits for a free slot of the 5-per-second limiter. */
 export async function withInputLock<T>(fn: () => Promise<T>): Promise<T> {
   if (active) throw new FivemMcpError('INPUT_BUSY', 'another input action is still running: wait for it to finish, then retry');
   const run = (async (): Promise<T> => {
-    for (;;) {
-      const now = Date.now();
-      while (stamps.length > 0 && now - stamps[0]! >= 1000) stamps.shift();
-      if (stamps.length < INPUT_PER_SECOND) {
-        stamps.push(now);
-        break;
-      }
-      await sleep(Math.max(10, 1000 - (now - stamps[0]!) + 5));
-    }
+    await takeSlot();
     return fn();
   })();
   active = run;
@@ -69,6 +78,25 @@ export async function withInputLock<T>(fn: () => Promise<T>): Promise<T> {
     return await run;
   } finally {
     active = undefined;
+  }
+}
+
+/**
+ * Like withInputLock, but for a run of several input steps (run_scenario): the lock is taken once and held until `fn`
+ * ends, and `fn` calls the `slot` function it gets before every input step, so the 5-per-second limit still applies to
+ * each step. Another input tool during the run is INPUT_BUSY.
+ */
+export async function withInputSession<T>(fn: (slot: () => Promise<void>) => Promise<T>): Promise<T> {
+  if (active) throw new FivemMcpError('INPUT_BUSY', 'another input action is still running: wait for it to finish, then retry');
+  let release: () => void = () => undefined;
+  active = new Promise<void>((r) => {
+    release = r;
+  });
+  try {
+    return await fn(takeSlot);
+  } finally {
+    active = undefined;
+    release();
   }
 }
 
@@ -313,6 +341,21 @@ function nextPath(from: PathName): PathName | undefined {
   return from === 'nui' ? 'control' : undefined;
 }
 
+/**
+ * Key mappings of `resource` for `key`. Only names that pass the press_key command rule are kept, so text from the
+ * resource's files never reaches the result unchecked. Empty when the resource or its files cannot be read.
+ */
+async function keyMappingsOf(ctx: AppContext, resource: string, key: string): Promise<KeyMapping[]> {
+  try {
+    const f = await ctx.resources.find(resource);
+    const info = f.primary ?? f.all[0];
+    if (!info) return [];
+    return (await mappingsForKey(info.dir, key)).filter((m) => COMMAND_RE.test(m.command.replace(/^-/, '+')) && /^[\w./ -]{1,200}$/.test(m.file));
+  } catch {
+    return [];
+  }
+}
+
 export async function pressKey(ctx: AppContext, a: PressArgs): Promise<ActionReport> {
   const p = plan(ctx, a);
   const ping = await requireDevStrict(ctx);
@@ -383,5 +426,16 @@ export async function pressKey(ctx: AppContext, a: PressArgs): Promise<ActionRep
   if (fallbackReason) report.fallbackReason = fallbackReason;
   if (res.playerData !== undefined) report.playerData = res.playerData;
   if (res.hintIfQuiet) report.hintIfQuiet = res.hintIfQuiet;
+  // A key the resource binds with RegisterKeyMapping never reaches its command through injected controls.
+  if (res.delivered && used === 'control' && p.keyName !== undefined && a.resource !== undefined) {
+    const maps = await keyMappingsOf(ctx, a.resource, p.keyName);
+    if (maps.length > 0) {
+      const list = maps.slice(0, 3).map((m) => `"${m.command}" (${m.file})`).join(', ');
+      const cmd = maps[0]!.command;
+      report.unverified =
+        `${a.resource} binds ${p.keyName} with RegisterKeyMapping (${list}). Injected controls do not reach a key mapping, so its handler most likely did not run. ` +
+        `Press it with command "${cmd.startsWith('+') || cmd.startsWith('-') ? cmd.replace(/^-/, '+') : cmd}" instead`;
+    }
+  }
   return report;
 }

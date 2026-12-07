@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "resource": "mcp_selftest",
+  "description": "Restart once, claim the reward with E and with the panel button, check money, item, denial and panel",
+  "steps": [
+    { "do": "restart", "label": "restart (reused when restart_and_verify just passed)" },
+    { "do": "run_test", "label": "server and client tests", "side": "both" },
+    { "do": "snapshot", "label": "before" },
+    { "do": "press_key", "label": "claim with E", "key": "E", "expect": "MARK server rewarded" },
+    {
+      "do": "expect",
+      "label": "the E reward arrived",
+      "withinMs": 3000,
+      "all": [
+        { "kind": "player", "accounts": { "cash": { "delta": 50 } }, "items": { "water_bottle": { "delta": 1 } } },
+        { "kind": "log", "pattern": "MARK client got reply|MARK reward received", "regex": true, "resource": "mcp_selftest" },
+        { "kind": "noErrors" }
+      ]
+    },
+    { "do": "snapshot", "as": "afterFirst", "label": "after the first claim" },
+    { "do": "press_key", "label": "claim again at once", "key": "E", "expect": "MARK server denied" },
+    {
+      "do": "expect",
+      "label": "the cooldown paid nothing",
+      "all": [{ "kind": "player", "since": "afterFirst", "unchanged": true }]
+    },
+    { "do": "press_key", "label": "open the panel", "command": "selftest_ui", "expect": "MARK ui opened" },
+    { "do": "wait_ui", "label": "panel is open", "frame": "mcp_selftest", "state": "open" },
+    { "do": "sleep", "label": "the 10 s cooldown has no log line or other signal to wait for", "ms": 10000 },
+    { "do": "snapshot", "as": "beforePanel", "label": "before the panel claim" },
+    { "do": "nui_click", "label": "panel reward button", "frame": "mcp_selftest", "text": "Ödül al", "expect": "MARK server rewarded" },
+    {
+      "do": "expect",
+      "label": "the panel reward arrived",
+      "withinMs": 3000,
+      "all": [
+        { "kind": "player", "since": "beforePanel", "accounts": { "cash": { "delta": 50 } }, "items": { "water_bottle": { "delta": 1 } } },
+        { "kind": "log", "pattern": "MARK reward received", "resource": "mcp_selftest", "minCount": 2 },
+        { "kind": "noErrors" }
+      ]
+    },
+    { "do": "press_key", "label": "close the panel", "command": "selftest_ui", "expect": "MARK ui closed" },
+    { "do": "wait_ui", "label": "panel is closed", "frame": "mcp_selftest", "state": "closed" }
+  ]
+}

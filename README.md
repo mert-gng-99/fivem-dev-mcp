@@ -46,20 +46,20 @@ command. The agent found it by using the feature, which is the part you would ot
 
 ## What it can do
 
-The server offers 27 tools.
+The server offers 28 tools.
 
 Restart and read the logs:
 
 | Tool | Use it to |
 | --- | --- |
-| `status` | see what is running (server, RCON, bridge, F8 console, players), which input paths work and which setup steps are missing |
-| `restart_and_verify` | check syntax, restart a resource, wait for the logs and get a PASS, FAIL or TIMEOUT verdict with errors at file and line. A syntax error is reported in under a second and the resource is not restarted. Problems of other resources are counted, `verbose` lists them |
+| `status` | see what is running (server, RCON, bridge, client log and F8 socket mode, players), which input paths work and which setup steps are missing |
+| `restart_and_verify` | check syntax, restart a resource, wait for the logs and get a PASS, FAIL or TIMEOUT verdict with errors at file and line (INCOMPLETE when the bridge lost events the log file could not cover). A syntax error is reported in under a second and the resource is not restarted. Problems of other resources are counted, `verbose` lists them. `then` runs a saved scenario or inline steps right after a PASS |
 | `resource_control` | start, stop, restart, ensure or refresh without the verification |
 | `server_command` | run a server console command |
 | `read_server_log` | page through `fxserver.log` with a cursor |
-| `read_client_console` | page through the F8 console, live when the game is open, from the client log file otherwise |
+| `read_client_console` | page through the F8 console from the client log file. `live: true` asks for the F8 socket and only works with `devcon` set to `lazy` |
 | `wait_for_log` | wait until a line matching a pattern shows up |
-| `client_command` | type a command into the F8 console |
+| `client_command` | run a command on the game client as if typed in F8. It goes through the bridge, needs a player in game, and its output comes from the client log |
 
 Run code and tests:
 
@@ -90,6 +90,14 @@ Move around, place props and use target menus:
 | `world` | list objects, peds and vehicles around the player with model, coords, network id and owner script, spawn test props and delete them again |
 | `target` | use qb-target or ox_target like a player: aim, hold the key, read the offered options, click one by label, then list the errors that followed |
 
+Run a whole test in one call:
+
+| Tool | Use it to |
+| --- | --- |
+| `run_scenario` | run an ordered list of steps (restart, snapshot, teleport, press a key, click, wait for a log line, a frame or a place, check the player, run tests) inside the server and get one compact report. Stops at the first failure |
+| `save_scenario` | validate a scenario and save it as `scenarios/<resource>/<name>.json`, so `run_scenario` can run it by name |
+| `list_scenarios` | list the saved scenarios with their size and sha256 |
+
 Find things in your code and in the natives:
 
 | Tool | Use it to |
@@ -98,8 +106,8 @@ Find things in your code and in the natives:
 | `lua_check` | check Lua syntax offline |
 | `search_native` | look up a native by name, with its parameters and whether it is client or server |
 
-The usual loop is the one a developer follows by hand. The agent runs `lua_check`, then `restart_and_verify` and
-fixes what failed. Then it tries the feature in game. It takes a `player` snapshot, presses the key the script
+The usual loop is the one a developer follows by hand. The agent runs `restart_and_verify`, which includes the Lua
+syntax check, and fixes what failed. Then it tries the feature in game. It takes a `player` snapshot, presses the key the script
 listens for with `press_key`, clicks the menu with `nui_click` or fills a field with `nui_type`, and reads the errors
 each of those tools lists. A `player` diff then shows whether money and items changed the way the script intends.
 No error and no change counts as a logic bug. `run_test`, `exec_lua` and `screenshot` cover the rest.
@@ -144,7 +152,8 @@ with the `/ping` output of the bridge helps a lot.
 ```
 
 Server commands go over RCON. The server log is read from the `fxserver.log` file txAdmin writes. The F8 console is
-read from the developer console port the FiveM client opens on localhost (29200, or 29300 on some builds). Anything
+read from the CitizenFX client log file, which the game writes live. The F8 socket of the game (port 29200) is off by
+default, see `devcon` in the config table. Anything
 that has to run inside the server or the game goes through `mcp_bridge`, a small Lua resource in this repo that
 answers HTTP requests on the server port. The NUI pages are read and driven through the debugger port of the game.
 
@@ -209,10 +218,22 @@ the two secrets. The file is in `.gitignore`. You can also use environment varia
 | `FIVEM_HOST`, `FIVEM_PORT` | default `127.0.0.1` and `30120` |
 | `FIVEM_PROTECTED_RESOURCES` | comma list that restart and stop refuse unless `force` is set |
 | `FIVEM_SETTLE_MS` | wait after a restart, default 6000 |
+| `FIVEM_DEVCON` | `off` (default) or `lazy`. Off never opens the F8 socket. Same as `"devcon"` in the config file |
+| `FIVEM_DEVCON_PORTS` | F8 socket port for lazy mode, default `29200`. Ports are tried in order and only one connection is ever held |
+| `FIVEM_DEVCON_STATE_DIR` | where lazy mode keeps its lock and stand-down files, default `%LOCALAPPDATA%\fivem-dev-mcp` |
 | `FIVEM_ALLOW_DANGEROUS_CONSOLE` | `1` lets `server_command` and `client_command` run config, ACL and secret commands (off by default) |
 | `FIVEM_NUI_DEVTOOLS_PORT` | port of the game's NUI debugger, default 13172. The host is always `127.0.0.1` |
 | `FIVEM_ALLOW_OS_INPUT` | `1` allows real keyboard and mouse input to the game window for calls that pass `via: "os"` (off by default). Same as `"allowOsInput": true` in the config file |
+| `FIVEM_SCENARIOS_DIR` | folder of saved test scenarios, default `scenarios` next to the config file. It must be outside the resources folder |
 | `FIVEM_ALLOW_REMOTE_HOST` | `1` allows a `host` other than `127.0.0.1`, `::1` or `localhost` (off by default, not recommended) |
+
+The F8 socket is off by default. With `devcon` set to `lazy` one process per machine (a lock file decides which)
+attaches only when a tool needs it. That happens while a player is in game, the client log has been quiet for 5 seconds
+and no restart or scenario is running. It sends the handshake once per connection, keeps the line open with a packet the
+game ignores, never reconnects by itself and closes only when the process ends. After a game crash it stands down and
+writes `devcon.disabled` in the state folder. Delete that file to allow the socket again. Even lazy mode cannot make the
+game side safe, it only makes the risky moments rare. One-shot runs of `scripts/call.mjs` and `scripts/smoke.mjs` never
+attach.
 
 ### Add it to your MCP client
 
@@ -516,14 +537,214 @@ flow. Copy the folder into a resources subfolder that `server.cfg` does not ensu
 `ensure mcp_selftest`. Outside the placement mode, E in `mcp_selftest` claims a test reward ($50 and a water bottle,
 once per 10 seconds) for the `press_key` checks. Remove it afterwards when you test on a real character.
 
+## Test scenarios
+
+A scenario is a list of steps that `run_scenario` runs in one call, inside the server, with no model turn between the
+steps. The agent writes it once, saves it with `save_scenario` and runs it later by name. After an edit,
+`restart_and_verify` with `then: {"scenario": "claim_reward"}` restarts, and on a PASS runs the scenario, in one call.
+
+```json
+{
+  "resource": "mcp_selftest",
+  "steps": [
+    { "do": "restart", "runTests": true },
+    { "do": "snapshot" },
+    { "do": "press_key", "key": "E", "expect": "MARK server rewarded" },
+    { "do": "expect", "withinMs": 3000, "all": [
+      { "kind": "player", "accounts": { "cash": { "delta": 50 } }, "items": { "water_bottle": { "delta": 1 } } },
+      { "kind": "noErrors" }
+    ] }
+  ]
+}
+```
+
+The report has one line per step with its status and time, and full detail (errors with file and line, log lines, an
+optional screenshot with `screenshotOnFail`) only for the step that failed. The run stops there unless
+`continueOnFail` is set. The step kinds are `restart`, `snapshot`, `teleport`, `set_waypoint`, `look_at`,
+`press_key`, `target`, `nui_click`, `nui_type`, `wait_log`, `wait_ui`, `wait_coords`, `world_list`, `run_test`, `sleep`
+and `expect`. The input steps call the same code as the single tools, so every guard of those tools applies, and the
+scenario holds the input lock once for the whole run. Nothing that runs your own code can be a step: `exec_lua`,
+`server_command`, `client_command`, `resource_control`, player writes, `via: "os"`, `bringToFront` and `force` are
+refused when the scenario is checked. `run_scenario` with `validateOnly: true` checks a scenario and shows its plan.
+
+The verdict is computed in code from data the server read, never from text:
+
+| Verdict | Meaning |
+| --- | --- |
+| `PASS` | every step passed and at least one positive check of game data held after an input or restart step: money or items that really changed, a job or gang, a `ui` frame open, a `world` object near a point, or the player within 50 m of a point |
+| `PASS_WEAK` | only log lines, the absence of errors or other checks that prove no effect held. A script can print anything, so this does not prove the feature works |
+| `SERVER_ONLY` | only `run_test` results proved something and no step used the game |
+| `FAIL` | a step failed, or the final drain saw an error of the resource |
+| `TIMEOUT` | a wait ran out, or the run used its 120 second budget |
+| `ABORTED` | a step could not run, for example the dev gate refused input. That says nothing about the script |
+
+Checks that claim nothing happened (`unchanged`, a log line that is `absent`, `noErrors`, a `ui` frame `closed`, a
+`world` check with `max: 0`) are never proof, since they also hold before an effect could land. With `withinMs` they
+must hold at every sample of the window.
+
+Three of these negative checks do not hold up the run: `noErrors`, a `log` check that is `absent` and a `player` check
+that is `unchanged`. In an `expect` step with `withinMs` they are looked at once right away, so an error that is already
+there fails that step as before. After that they are watched alongside the next steps, looked at again between the
+steps and before a `restart` step starts a new log period, and judged at the end of the run together with the final
+drain. The run keeps watching until the window of the check is over, even when `drainMs` is 0, so a check always covers
+at least its `withinMs`. A violation seen at any time fails the step that asked for the check, even when it shows up
+during a later step. `noErrors` and `absent` can only get worse, so they stay in force until the end of the run. An
+`unchanged` check describes a state that later steps may change on purpose, so it is looked at between steps only until
+the first look at or after the end of its window. A look that finds a change then counts as a violation, so a long step
+that spans the end of the window can fail it. The report lists every such check as held, violated or not judged, with
+the time it was watched and the number of looks. Positive checks keep blocking, and a mixed `expect` only defers its
+negative part. `blocking: true` on the step makes these checks block for the whole window again, the old behaviour. A game check that held before any input or restart step only shows the state
+the run started in and is not proof either. A `ui` frame counts as closed when it is hidden, or when it is not loaded
+after the run saw it loaded, so a wrong frame name fails. A `teleport` step fails when the player did not arrive, for
+example when the point is under the ground and the player fell through the map (the bridge then puts the player back
+where the teleport started). A `log` check with `resource` matches server lines of that resource and client lines that
+start with `[resource]`, because the client log names no resource for a plain print. Matchers that cannot fail (a `min` far below zero, a `world`
+check with `min: 0` and no `max`) are refused when the scenario is checked. If the bridge lost events to its buffer, a
+PASS becomes PASS_WEAK.
+
+After the last step the run watches the logs for `drainMs` and fails on an error of the resource. The default is 6000,
+which covers the log file flush. It is 2000 only when the bridge channel was proven in this session, by the same
+self-check or canary the restart window uses, and the resource has no server JS. The canary of the restart at the start
+of the run is looked at before the drain, so a long first run can already get the short drain. `0` skips the drain. The report states that window and why it was chosen. A `restart` step starts a new log
+period, so lines of the old instance never count for the steps after it. Money and item checks compare with a
+`snapshot` step of the same run. An account name that does not exist fails the check, so a typo cannot pass with a
+delta of 0. Game text and log text in the report stays inside untrusted blocks. A run is capped at 60 steps and 120
+seconds.
+
+Saved scenarios live in the `scenariosDir` folder (config key or `FIVEM_SCENARIOS_DIR`, default `scenarios` next to
+the config file), outside the resources folder, so a script under test cannot plant steps. Names are letters, digits,
+`_`, `.` and `-`, Windows device names such as `con` or `nul` and names that end in a dot are refused, files are
+capped at 64 KB, symbolic links are refused, a scenarios folder that leads into the resources folder through a link is
+refused, and a file is checked again on every run. The
+report prints the sha256 of the file. `test-resources/scenarios/mcp_selftest/claim_reward.json` is an example for the
+test resource: copy it into the scenarios folder.
+
+## Making it faster
+
+These numbers come from one live round on a QBCore server (FXServer build 17000, about 190 resources) with the game
+connected and a character in the world, on one Windows 11 PC. Your server will differ, but the ratios should hold.
+`mcp_nojs` below is a copy of the test resource without its server JS file.
+
+| What | Time |
+| --- | --- |
+| First restart of a session, clean | 7.6 to 11.3 s (4 runs) |
+| Clean restart once the bridge channel is proven | 4.85 to 4.95 s (14 runs), also when sent right after the previous one |
+| Clean restart of a resource with server JS | 11.2 to 13.4 s, always the full window |
+| Failing restart, top-level error | 0.59 to 0.68 s (8 runs back to back) |
+| Failing restart, error in a thread after `Wait(3000)` | 3.7 to 3.8 s, server and client |
+| Failing restart, client top-level error | 1.1 s |
+| Lua syntax error | 0.04 s, nothing is restarted |
+| Restart, feature scenario of 16 steps, one call, first in a session | 29.7 and 32.2 s (`mcp_nojs`), 34.5 s (`mcp_selftest`) |
+| The same, later in the session | 23.1 to 23.4 s (`mcp_nojs`, 5 runs), 29.6 to 35.8 s (`mcp_selftest`) |
+| The same feature the old way, 10 single calls and a 10 s wait | 26.6 to 26.9 s (earlier round, 5 runs) |
+
+The scenario contains a 10 s sleep for the cooldown of the test resource, so about 10 s of every scenario row is that
+wait. The gain of the one call way is mostly in model turns: one call and a short report against ten calls and ten
+results.
+
+The first change is scenarios. `run_scenario` runs a whole feature test in one call: restart, snapshot, press a key or
+click, wait for a log line, check money, items, the world or a test. The steps run inside the server one after another,
+with no model turn between them. The report is one verdict line and one line per step, and full detail only for the step
+that failed. Single step costs: a teleport 3.2 to 3.4 s, `press_key` with `expect` 0.9 to 1.3 s (2.3 s without it),
+`nui_click` 1.1 to 1.3 s, `nui_type` 2.5 s, `wait_ui` and `look_at` 0.1 s. An `expect` with `withinMs` and only a
+`noErrors` check no longer holds up the run: such a check runs alongside the next steps.
+
+The second is the one call loop. `restart_and_verify` with `then` restarts the resource and, on a PASS, runs a saved
+scenario right after it. After a FAIL, TIMEOUT or INCOMPLETE the scenario is skipped and the result says so. When the
+scenario starts with a `restart` step of the same resource and asks nothing more of it (no `runTests`, `thorough`,
+`settleMs` or `timeoutMs`), that step reuses the restart that just passed. Live, a deliberate logic bug (the reward
+logged success but paid no cash) passed the restart and failed the scenario at its money check, in 9.2 s.
+
+The third is the short restart window. The first restart in a session always waits the full quiet window, 6 s after the
+last relevant log line. A shorter window is used only when the bridge event channel has proven in this session that it
+delivers every line the server log has. Two proofs count. The self-check compares, at least 8 s after a restart, the
+warnings and errors in the log file with the bridge events of that restart, line by line and with their counts, and
+needs 3 distinct lines that both channels carried. The canary is the proof of a clean session: at the first restart of a
+session, after the verdict is built, the MCP server asks the bridge to print four fixed lines (two warnings and two lines
+formatted like a `SCRIPT ERROR`, each with `MCP-CANARY`, a random nonce of the session and a note that it is a test
+line), and at least 8 s later checks that each one reached both the bridge channel and `fxserver.log` with the same key
+and level. Live, the short window was on from the second restart that came 8 s or more after the first.
+
+The canary route is `POST /canary`. It passes the same token and dev gate checks as the other dev routes, accepts
+nothing but the 16 hex characters of the nonce, prints nothing else, and allows one call per 10 s and 30 per rolling
+hour. An older limit of 12 per bridge start was used up by short sessions in the live test and then needed a bridge
+restart. A bridge copy without the route answers `not_found` and only the self-check can prove the channel. Canary lines
+of this process are removed from every read, so they never show up in a result, an error list, a wait or the LATE
+ERRORS block. A line of another resource that prints the same words is not hidden.
+
+Any real gap turns the short window off for the rest of the session: a warning or error that the file has and the bridge
+never delivered, in a self-check, in a canary check or in the window of a restart. Lines that node writes to STDERR never
+reach the bridge, so they are left out of that comparison. Instead, a resource with server JS never gets the short
+window, its window lasts at least 11 s after the start, its scenario drain is always the full 6 s, and an input tool
+given that resource waits 6 s after the action instead of 2 s. A full bridge
+buffer or a missing log file makes the check inconclusive, which keeps the full window. `thorough: true` forces the full
+window at any time.
+
+A restart that comes less than 8 s after the previous one cannot run the self-check of that one yet, because the file
+may not have flushed. Before, such a restart always took the full window (10.8 to 11.3 s live). Now, in a session that
+is already proven and has seen no gap, it keeps the short window. The waiting check is not dropped: it keeps its older
+mark, so when it runs at a later restart it covers every restart since. A chain of quick restarts can put it off for at
+most 60 s, then the short window waits for it again.
+
+fxserver.log lags up to about 5 s, so the lines of a restart that ended a moment ago can arrive after the next one began.
+Live, a clean restart sent right after a failing one came back FAIL with the old error, and the comparison flagged a
+false gap. Each restart now remembers where it stopped reading the file and how many of its restarts the file has not
+shown yet (counted by their `Started` or `Couldn't start` lines). The next restart of the same resource reads on from
+there and skips those blocks, and file lines that come before the new start's own first lifecycle line never count for
+it, because the file keeps print order. The result says when lines were skipped.
+
+RCON allows 5 quick commands, then 1 every 5 s. Each restart used two (`refresh` and `ensure`), so quick failing
+restarts ran into the limit and the next one waited up to 9 s in the queue. `refresh` is now skipped when the manifest
+and the file list of the resource are the same as at the last refresh in this session (an edit of a script needs no
+refresh), and the result says so. When RCON would have to wait and the server lets the bridge resource run the command,
+the bridge runs it at once. On the test server the bridge was not allowed to run `ensure` ("Access denied for command
+ensure"), so RCON is used there and the bridge is not asked again. A command that the bridge may have run is never sent a
+second time through RCON.
+
+The quiet timer is extended only by lines that matter for the verdict: lines of the resource under test (its channel,
+its file, its name in the text or its traceback), warnings or errors that no resource owns, and errors of a resource
+that depends on it or that it depends on (from the manifests). If the manifests cannot be read, the first error of each
+other resource extends it once. Plain lines and warnings of other resources never extend it. They are still collected,
+counted as unrelated and listed. A warning or error that only fxserver.log carries extends the short window whatever
+resource it names. `window.quiet` in the result says what drove the timer and how the window ended. Live, 24 lines of
+chatter from another resource over 9.6 s left a clean short window at 4.9 s. The input tools use the same rule for their
+settle time when a `resource` is given.
+
+The short window ends 4 s after the last relevant line. A PASS on it says so in its head line, for example
+`PASS (short window: errors later than 4.8 s after the start were not watched)`. Live, an error after `Wait(3000)` was
+caught in 3.7 s on the server and 3.8 s on the client, and an error after `Wait(8000)` was not: it came once under LATE
+ERRORS in the next call 10 s later, and not again. Treat a short window PASS as a quick check, not a proof.
+
+An error of the new instance ends the wait 500 ms after it. Errors that the old instance raises while it stops (an
+`onResourceStop` handler) come before the new start. They are listed under `oldInstanceErrors` and do not fail the new
+start, but the head line names them, and it also names errors of other resources that came during the window. A node
+STDERR line that names no resource (a `DeprecationWarning`, or a rejection with a value that is not an Error) counts as
+the resource's own when it has server JS, with a note that another JS resource may have printed it. Live, a `DEP0005`
+warning used to land under unrelated with a PASS and 0 warnings. With a player in game and a resource that has client
+scripts or a NUI page, a PASS also needs the client to report its own start of the new instance. Without it the status
+is `INCOMPLETE`. If the bridge buffer (5000 events) overflows, the window falls back to the full one, and when the log
+file could not cover the lost lines the status is `INCOMPLETE`.
+
+A start that the bridge still reports as starting 10 s after its Starting line ends as TIMEOUT with `hungStart: true`.
+Live, starts that blocked the server thread for 4 s and 12 s gave a correct PASS both times.
+
+Errors that arrive after a verdict are listed at the top of the next verifying result under LATE ERRORS, once, with the
+call they came from. The ledger is read only when the next verifying call starts, so an error that arrives with no later
+call is not shown.
+
+Not measured or not tried live: a dev lock or an untrusted player that joins in the middle of a scenario, a scenario of
+60 s, `look_at` with `netId` or `spawnId`, ox_target, `wait_ui` with `nui_devtools` off, the bridge path for commands on
+a server that allows it, the 60 s limit of a deferred self-check, and how many tool calls an agent saves with these
+tools.
+
 ## Things to know
 
 - txAdmin writes `fxserver.log` every 5 seconds and the lines have no timestamps. A restart check therefore takes
   about 9 seconds, and events from different sources are ordered by the time they were read.
-- The F8 console and the in-game tools need you to be on the server with a character loaded. With the game closed the
-  verdict covers the server side only, and the result says so.
-- The F8 console port is not an official API. The Enhanced client does not have it, and then only the client log file
-  is available.
+- The in-game tools need you to be on the server with a character loaded. With no client log, or no player in game,
+  the verdict covers the server side only, and the result says so.
+- Client lines come from the client log file, so they work with the Enhanced client too. The F8 socket (`devcon`) is not
+  an official API and the Enhanced client does not have it.
 - RCON allows 5 quick commands, then 1 every 5 seconds. Commands are queued.
 - `exec_lua` runs inside `mcp_bridge`, so globals of other resources are not visible. Use their exports. `QBCore` is
   available when qb-core (or Qbox with its qb bridge) is started, and `ESX` when es_extended is started. Use
@@ -539,6 +760,13 @@ once per 10 seconds) for the `press_key` checks. Remove it afterwards when you t
   lookarounds are not supported, and matching is always case-insensitive.
 - `refresh` prints a warning for every duplicate resource folder and folder without a manifest. `restart_and_verify`
   counts them under `unrelated` and shows the first 3 lines, errors first. Pass `verbose: true` for the full list.
+- A resource with a broken `fxmanifest.lua` that is restarted while you are in game kicks the game to the main menu
+  ("Couldn't load resource"). Live, after the rejoin the game started that resource at join but never again on a server
+  restart of it, while a copy under another name restarted fine. `restart_and_verify` reports this as `INCOMPLETE` with
+  `clientStart: "not seen"`. Rejoin the server, and test manifest errors with the game closed.
+- In the live test the game window came to the front three times for a few seconds while no tool used OS input. The
+  times were close to a spawn, a restart and a client resource restart, so the game itself may take focus on those. It
+  was not proven either way.
 - `restart_and_verify` PASS means the resource started without errors. Code in event and key handlers only runs when
   the event fires. In the live test a nil field in a server event handler passed `lua_check` and the restart, and
   `press_key` E then reported it with file, line and code.
@@ -553,6 +781,9 @@ once per 10 seconds) for the `press_key` checks. Remove it afterwards when you t
   that fails with "is not available in this framework version" means the bridge copy is older than this fix.
 - A script that polls with a long `Wait` between checks may miss a short press. Raise `holdMs` (at most 2000).
 - A script that reads a `RegisterKeyMapping` key does not see injected controls. Use the command form of `press_key`.
+  When `press_key` gets a `resource` and that resource binds the key with `RegisterKeyMapping`, the result is
+  `RESULT INCOMPLETE` with the command to use, unless an `expect` matched or the UI or the player changed. Live, F6
+  said OK with no error before this check, while the handler never ran. A scenario step in that case fails.
 - GTA may open its pause menu when the window loses focus. `nui_state` and every input result show `pauseMenu`.
   Scripts such as qb-inventory refuse to open while it is active, and the control path then reaches the pause menu
   instead. Close it with `press_key` ESC with `via: "control"`, or bring the game forward once.
@@ -607,6 +838,9 @@ The short version:
 - Code sent to `exec_lua` runs in a sandbox with a time limit. The sandbox stops mistakes. It does not protect against
   someone who holds the token.
 - Real keyboard and mouse input stay off until you set `allowOsInput`.
+- `restart_and_verify` with `then` also sends input to the game and reads the player, under the same dev gate, input
+  lock and limits as the input tools. If your client approves tools one by one, approving that call approves the input
+  of its scenario too.
 - Every write action that spawns, teleports or changes a player has hard caps.
 
 ### Bridge settings
@@ -656,10 +890,16 @@ no longer accepted, so read again without a cursor.
   screenshot tool and the OS input path were.
 - The tools were developed on Windows 11 with the Legacy FiveM client. The Enhanced client has no F8 console port, and
   Linux and macOS servers were not tried.
-- The FiveM client crashed three times in `devcon.dll` during one long test night while resources were restarted fast
-  with the F8 socket connected. It did not happen again in a later session with many connections and restarts, and the
-  cause is not known. If you see it, report which resource restarts were running.
-- The test suite is 680 unit tests with fake servers, fake game replies and static checks of the Lua files. It does
+- The FiveM client crashed at least three times inside `devcon.dll`, the F8 console server, while the old versions of
+  these tools were attached to it. Two of the crashes came during resource restarts and one came right after joining.
+  The FiveM source has two unlocked spots in that server. One is shared state that the console print thread and the
+  network thread both change. The other is a connection that is closed while console text is being sent to it. Busy
+  moments such as boot, join and fast restarts make both more likely. FiveM pull request 4206 describes the same crash
+  and was not merged. For that reason the F8 socket is now off by default. Client output is read from the CitizenFX log
+  file, which the game writes live, and `client_command` goes through the bridge. If you set `devcon` to `lazy`, one
+  process at a time connects only while you are in game and the console is quiet, and it stops for good after a crash.
+  The risk on the game side is still there in that mode.
+- The test suite is 1000 unit tests with fake servers, fake game replies and static checks of the Lua files. It does
   not start FXServer.
 - A game that a modified client controls can return any value. Treat client results as hints.
 

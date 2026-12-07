@@ -57,7 +57,11 @@ export function explainError(e: unknown, config?: Config): string {
 
   if (e instanceof DevconError) {
     if (e.code === 'NOT_CONNECTED') {
-      return 'The F8 console is not reachable: the game is not running or not connected (devcon ports 29200/29300). Use launch_client, wait until you are in game, then retry. The Enhanced client has no devcon port.';
+      return (
+        'The F8 console socket is not used: devcon is off by default because attaching to it can crash the game. ' +
+        'client_command runs through the bridge and needs a player in game, so check status. To use the socket anyway, set devcon to lazy.' +
+        (e.message && e.message !== 'devcon not connected' ? ` Reason: ${e.message}` : '')
+      );
     }
     return `F8 console error (${e.code}): ${e.message}`;
   }

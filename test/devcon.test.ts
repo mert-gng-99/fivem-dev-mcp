@@ -118,7 +118,7 @@ async function setup(
   clientOpts: Partial<ConstructorParameters<typeof DevconClient>[0]> = {},
 ): Promise<{ f: Fake; c: DevconClient }> {
   const f = await fake(fakeOpts);
-  const c = new DevconClient({ host: '127.0.0.1', ports: [f.port], reconnectMs: 50, ...clientOpts });
+  const c = new DevconClient({ host: '127.0.0.1', ports: [f.port], reconnectMs: 50, quietMs: 0, ...clientOpts });
   cleanups.push(async () => {
     await c.stop();
     await f.close();
@@ -312,7 +312,7 @@ describe('DevconClient', () => {
   });
 
   it('reconnects after the server drops the connection', async () => {
-    const { f, c } = await setup({ extras: [chan(['ch'])] });
+    const { f, c } = await setup({ extras: [chan(['ch'])] }, { reconnect: true });
     const states: string[] = [];
     c.on('state', (s: string) => states.push(s));
     c.start();
@@ -329,31 +329,98 @@ describe('DevconClient', () => {
     expect(states).toEqual(['connecting', 'connected', 'disconnected', 'connected']);
   });
 
-  it('re-sends PPCR on silence and drops a dead connection', async () => {
-    const { f, c } = await setup({}, { keepaliveMs: 100, keepaliveTimeoutMs: 100 });
+  it('sends PPCR once and then only 8 zero bytes of noop, each chunk at least 4 bytes', async () => {
+    const { f, c } = await setup({}, { noopMs: 50 });
     c.start();
     await c.waitForConnected(2000);
-    await waitFor(() => f.conns[0]!.chunks.length >= 2);
-    expect(f.conns[0]!.chunks[1]!.data).toEqual(Buffer.from('PPCR'));
-    // The fake never answers the second PPCR, so the client gives up and reconnects.
-    await waitFor(() => f.conns.length >= 2, 3000);
-    expect(c.status().lastError).toBe('keepalive timeout');
+    await sleep(300);
+    const chunks = f.conns[0]!.chunks.map((x) => x.data);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.every((d) => d.length >= 4)).toBe(true);
+    const all = Buffer.concat(chunks);
+    expect(all.toString('latin1').split('PPCR').length - 1).toBe(1);
+    expect(chunks[0]).toEqual(Buffer.from('PPCR'));
+    for (const d of chunks.slice(1)) expect(d).toEqual(Buffer.alloc(8));
   });
 
-  it('a reply to the keepalive PPCR keeps the connection', async () => {
-    const { f, c } = await setup({}, { keepaliveMs: 80, keepaliveTimeoutMs: 150 });
+  it('never closes a silent connection on its own', async () => {
+    const { f, c } = await setup({}, { noopMs: 30 });
     c.start();
     await c.waitForConnected(2000);
-    f.conns[0]!.sock.on('data', (d) => {
-      if (d.toString('ascii') === 'PPCR') f.conns[0]!.sock.write(ainf());
-    });
-    await sleep(500);
-    expect(f.conns.length).toBe(1);
+    await sleep(300);
     expect(c.status().state).toBe('connected');
+    expect(f.conns.length).toBe(1);
+    expect(f.conns[0]!.sock.destroyed).toBe(false);
+  });
+
+  it('without reconnect it makes one attempt and stays disconnected', async () => {
+    const { f, c } = await setup({ extras: [chan(['ch'])] });
+    c.start();
+    await c.waitForConnected(2000);
+    f.conns[0]!.sock.destroy();
+    await waitFor(() => c.status().state === 'disconnected');
+    await sleep(300);
+    expect(f.conns.length).toBe(1);
+    expect(c.status().state).toBe('disconnected');
+  });
+
+  it('uses only the first accepting port', async () => {
+    const f1 = await fake();
+    const f2 = await fake();
+    const c = new DevconClient({ host: '127.0.0.1', ports: [f1.port, f2.port], quietMs: 0 });
+    cleanups.push(async () => {
+      await c.stop();
+      await f1.close();
+      await f2.close();
+    });
+    c.start();
+    expect(await c.waitForConnected(2000)).toBe(true);
+    await sleep(100);
+    expect(f1.conns.length).toBe(1);
+    expect(f2.conns.length).toBe(0);
+  });
+
+  it('stop() sends FIN before the socket closes', async () => {
+    const { f, c } = await setup();
+    c.start();
+    await c.waitForConnected(2000);
+    const order: string[] = [];
+    f.conns[0]!.sock.on('end', () => order.push('end'));
+    f.conns[0]!.sock.on('close', () => order.push('close'));
+    await c.stop();
+    await waitFor(() => order.includes('close'));
+    expect(order).toEqual(['end', 'close']);
+  });
+
+  it('stop() waits for a quiet console before closing', async () => {
+    const { f, c } = await setup({ extras: [chan(['ch'])] }, { quietMs: 400 });
+    c.start();
+    await c.waitForConnected(2000);
+    f.conns[0]!.sock.write(prnt('ch', 'x\n'));
+    await waitFor(() => c.status().nextSeq === 1);
+    const t0 = Date.now();
+    await c.stop();
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(300);
+  });
+
+  it('a CMND and a noop at the same moment arrive in separate chunks, the CMND starting with CMND', async () => {
+    const { f, c } = await setup({}, { noopMs: 20 });
+    c.start();
+    await c.waitForConnected(2000);
+    for (let i = 0; i < 5; i++) {
+      await c.sendCommand(`echo ${i}`);
+      await sleep(15);
+    }
+    const chunks = f.conns[0]!.chunks.map((x) => x.data);
+    const cmnds = chunks.filter((d) => d.toString('ascii', 0, 4) === 'CMND');
+    expect(cmnds).toHaveLength(5);
+    for (const d of chunks) {
+      expect(d.equals(Buffer.alloc(8)) || d.toString('ascii', 0, 4) === 'CMND' || d.equals(Buffer.from('PPCR'))).toBe(true);
+    }
   });
 
   it('reconnects on a corrupt stream', async () => {
-    const { f, c } = await setup();
+    const { f, c } = await setup({}, { reconnect: true });
     c.start();
     await c.waitForConnected(2000);
     f.conns[0]!.sock.write(Buffer.from('HTTP/1.1 400 Bad Request\r\n\r\n'));

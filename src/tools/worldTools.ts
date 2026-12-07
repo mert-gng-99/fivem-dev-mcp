@@ -5,10 +5,10 @@ import type { AppContext } from '../context.js';
 import { FivemMcpError } from '../errors.js';
 import { withInputLock } from '../input.js';
 import { runVerified } from '../verify.js';
-import { asRecord, buildAim, callWorld, parseCoords, requireWorldFeature, runTarget, targetAction, teleportAction } from '../world.js';
+import { asRecord, callWorld, lookAtAction, readPoint, runTarget, targetAction, teleportAction, waypointAction, worldListAction } from '../world.js';
 import type { BridgeWorldRequest } from '../types.js';
 import { defineTool, json, ok, sanitizeDeep, untrustedBlock } from './common.js';
-import { requireDevStrict, takeScreenshots } from './gameTools.js';
+import { takeScreenshots } from './gameTools.js';
 import { verifyOpts, verifyShape } from './inputTools.js';
 
 const player = z.number().int().min(1).optional().describe('Server id. Optional when exactly one player is online');
@@ -26,19 +26,6 @@ const aimShape = {
   model: modelName.optional().describe('The nearest entity of this model name or hash'),
   radius: z.number().min(1).max(100).optional().describe('Search radius for model. Default 30'),
 };
-
-type PosArgs = { x?: number | undefined; y?: number | undefined; z?: number | undefined; coords?: string | undefined };
-
-/** x,y,z or a coords string. Returns what is given, never throws for a missing point. */
-function readPoint(a: PosArgs): { x?: number; y?: number; z?: number; heading?: number } | undefined {
-  if (a.coords !== undefined) {
-    if (a.x !== undefined || a.y !== undefined || a.z !== undefined) throw new FivemMcpError('BAD_ARGS', 'give x,y,z or coords, not both');
-    return parseCoords(a.coords);
-  }
-  if (a.x === undefined && a.y === undefined && a.z === undefined) return undefined;
-  if (a.x === undefined || a.y === undefined || a.z === undefined) throw new FivemMcpError('BAD_ARGS', 'x, y and z go together');
-  return { x: a.x, y: a.y, z: a.z };
-}
 
 function row(r: unknown): string {
   return JSON.stringify(sanitizeDeep(r, 200));
@@ -93,17 +80,8 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
     },
     async (a) =>
       withInputLock(async () => {
-        if ((a.x === undefined) !== (a.y === undefined)) throw new FivemMcpError('BAD_ARGS', 'x and y go together');
-        if (a.clear === true && a.x !== undefined) throw new FivemMcpError('BAD_ARGS', 'give x,y or clear, not both');
-        const op = a.clear === true ? 'clear' : a.x !== undefined ? 'set' : 'get';
-        const r = await callWorld(ctx, {
-          action: 'waypoint',
-          op,
-          ...(a.x !== undefined && a.y !== undefined ? { x: a.x, y: a.y } : {}),
-          ...(a.player !== undefined ? { player: a.player } : {}),
-        });
-        const wp = asRecord(r.data['waypoint']);
-        return ok(`WAYPOINT ${wp['exists'] === true ? 'SET' : 'NONE'} (${op})\n${untrustedBlock('waypoint', row(wp))}`);
+        const r = await waypointAction(ctx, a);
+        return ok(`WAYPOINT ${r.waypoint['exists'] === true ? 'SET' : 'NONE'} (${r.op})\n${untrustedBlock('waypoint', row(r.waypoint))}`);
       }),
   );
 
@@ -128,23 +106,10 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
     },
     async (a) =>
       withInputLock(async () => {
-        const aim = buildAim(a, true)!;
-        const ping = await requireDevStrict(ctx);
-        requireWorldFeature(ping);
-        const r = await ctx.bridge.world({
-          action: 'look',
-          aim,
-          ...(a.offsetZ !== undefined ? { offsetZ: a.offsetZ } : {}),
-          ...(a.turnPed !== undefined ? { turnPed: a.turnPed } : {}),
-          ...(a.player !== undefined ? { player: a.player } : {}),
-        });
-        const data = asRecord(r.data['aim']);
-        let text = `${data['aimed'] === true ? 'AIMED' : 'NOT_AIMED'}${data['hit'] === true ? ' hit' : ' no hit'}${data['hitIsTarget'] === true ? ' hitIsTarget' : ''}\n${untrustedBlock('look_at', json(sanitizeDeep(data, 200)), 400)}`;
-        const ye = typeof data['yawError'] === 'number' ? Math.abs(data['yawError']) : undefined;
-        const pe = typeof data['pitchError'] === 'number' ? Math.abs(data['pitchError']) : undefined;
-        if (data['aimed'] !== true && ye !== undefined && pe !== undefined && ye < 1.5 && pe >= 1.5) {
-          text += '\nnote: the direction is right but the gameplay camera stops at its pitch limit, so it cannot tilt far enough to that point. Stand farther away (teleport) or aim at an entity';
-        }
+        const r = await lookAtAction(ctx, a);
+        const data = r.data;
+        let text = `${r.aimed ? 'AIMED' : 'NOT_AIMED'}${r.hit ? ' hit' : ' no hit'}${r.hitIsTarget ? ' hitIsTarget' : ''}\n${untrustedBlock('look_at', json(sanitizeDeep(data, 200)), 400)}`;
+        if (r.pitchNote) text += `\nnote: ${r.pitchNote}`;
         if (a.screenshot !== true) return ok(text);
         try {
           const shots = await takeScreenshots(ctx, a.player !== undefined ? { player: a.player } : {});
@@ -192,21 +157,8 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
       const pt = readPoint(a);
       const who = a.player !== undefined ? { player: a.player } : {};
       if (a.action === 'list') {
-        if (pt && pt.z === undefined) throw new FivemMcpError('BAD_ARGS', 'a list centre needs x, y and z');
-        const req: BridgeWorldRequest = {
-          action: 'list',
-          ...(pt ? { x: pt.x!, y: pt.y!, z: pt.z! } : {}),
-          ...(a.radius !== undefined ? { radius: a.radius } : {}),
-          ...(a.types !== undefined ? { types: a.types } : {}),
-          ...(a.models !== undefined ? { models: a.models } : {}),
-          ...(a.limit !== undefined ? { limit: a.limit } : {}),
-          ...(a.includePlayers !== undefined ? { includePlayers: a.includePlayers } : {}),
-          ...who,
-        };
-        const r = await callWorld(ctx, req);
-        const rows = Array.isArray(r.data['entities']) ? (r.data['entities'] as unknown[]) : [];
-        const total = typeof r.data['total'] === 'number' ? r.data['total'] : rows.length;
-        return ok(`${total} entities within ${a.radius ?? 20} m, showing ${rows.length}\n${untrustedBlock('world list', rows.map(row).join('\n') || '(none)', 600)}`);
+        const l = await worldListAction(ctx, a);
+        return ok(`${l.total} entities within ${l.radius} m, showing ${l.rows.length}\n${untrustedBlock('world list', l.rows.map(row).join('\n') || '(none)', 600)}`);
       }
       return withInputLock(async () => {
         if (a.action === 'spawn') {

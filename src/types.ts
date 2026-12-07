@@ -96,6 +96,10 @@ export interface Config {
   bridgeResourceName: string;
   protectedResources: string[];
   devconPorts: number[];
+  /** F8 console socket (devcon.dll). 'off' (default) never opens it, 'lazy' attaches only when a tool needs it and the game is idle. */
+  devcon: 'off' | 'lazy';
+  /** Where the lazy-mode lock and stand-down marker live. Default %LOCALAPPDATA%\fivem-dev-mcp. */
+  devconStateDir: string;
   /** Wait after restart before reading logs (txAdmin flushes every ~5 s). */
   settleMs: number;
   nativesCacheDir: string;
@@ -111,6 +115,11 @@ export interface Config {
    * and never touches window focus. allowOsInput in the config file or FIVEM_ALLOW_OS_INPUT=1.
    */
   allowOsInput: boolean;
+  /**
+   * Folder of saved scenarios (<scenariosDir>/<resource>/<name>.json). Default: "scenarios" next to the config file. It must be
+   * outside the resources folder, so a script under test cannot plant steps.
+   */
+  scenariosDir?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,21 +201,23 @@ export interface ResolvedLocation {
 // Devcon (src/devcon.ts)
 // ---------------------------------------------------------------------------
 
-export type DevconState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'stopped';
+export type DevconState = 'idle' | 'connecting' | 'connected' | 'disconnected' | 'stopped' | 'disabled' | 'standby' | 'stood_down';
 
 export interface DevconOptions {
   host: string;
-  /** Tried in order each attempt. Default [29200, 29300]. */
+  /** Tried in order. The first port that accepts is used, never two at once. Default [29200]. */
   ports: number[];
   /** Ring buffer capacity in events. Default 5000. */
   bufferSize?: number;
-  /** Delay between reconnect attempts. Default 3000. */
+  /** Delay between reconnect attempts, only with reconnect true. Floor 60000 unless set explicitly. */
   reconnectMs?: number;
-  /** Re-send PPCR after this long without inbound frames. Default 2000 (the game closes a devcon socket that stays silent for about 5 s). */
-  keepaliveMs?: number;
-  /** Close socket if no frame arrives this long after a keepalive PPCR. Default 3000. */
-  keepaliveTimeoutMs?: number;
+  /** Retry after a drop. Default false: one connection attempt per start(). */
+  reconnect?: boolean;
+  /** Write 8 zero bytes after this long without a write of ours (the game ignores them and resets its idle timer). Default 2000. */
+  noopMs?: number;
   connectTimeoutMs?: number;
+  /** Wait for this long without frames before a graceful stop closes the socket. Default 2000. */
+  quietMs?: number;
 }
 
 export interface DevconStatus {
@@ -605,6 +616,16 @@ export interface BridgeCommandRequest {
   command: string;
   /** Console lines are captured for this long after ExecuteCommand. Default 500, max 5000. */
   captureMs?: number;
+}
+
+export interface BridgeCanaryRequest {
+  /** 16 lower case hex characters chosen by the MCP server. */
+  nonce: string;
+}
+
+export interface BridgeCanaryResponse extends BridgeOk {
+  /** How many canary lines the bridge printed. */
+  printed: number;
 }
 
 export interface BridgeCommandResponse extends BridgeOk {

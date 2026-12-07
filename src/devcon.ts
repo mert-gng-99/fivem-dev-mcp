@@ -18,6 +18,11 @@ const FRAGMENT_FLUSH_MS = 250;
 /** A traceback line must follow the previous line of its SCRIPT ERROR within this time. */
 const TRACE_WINDOW_MS = 1000;
 const CHAN_ENTRY = 58;
+const RECONNECT_FLOOR_MS = 60_000;
+const STOP_QUIET_MS = 2000;
+const STOP_CAP_MS = 3000;
+const CLOSE_GRACE_MS = 200;
+const HANDSHAKE_TIMEOUT_MS = 3000;
 
 // ---------------------------------------------------------------------------
 // Frame encoding / decoding
@@ -136,13 +141,18 @@ function looksLikeContinuation(text: string): boolean {
   return t.startsWith('> ') || t.startsWith(' ') || t.startsWith('\t') || t === '---' || t.startsWith('stack traceback');
 }
 
+// Game-side hazard, why this client is so quiet: devcon.dll keeps unlocked global state (the known-command and
+// known-channel sets) that its print thread and network thread both change, and closes a client while prints are
+// written to it. Every PPCR and every disconnect during output can corrupt the game heap (citizenfx/fivem PR 4206,
+// never merged). So: one PPCR per connection, no repeated handshake, no auto reconnect, a graceful close.
 export class DevconClient extends EventEmitter {
   private readonly host: string;
   private readonly ports: number[];
   private readonly bufferSize: number;
   private readonly reconnectMs: number;
-  private readonly keepaliveMs: number;
-  private readonly keepaliveTimeoutMs: number;
+  private readonly reconnect: boolean;
+  private readonly noopMs: number;
+  private readonly quietMs: number;
   private readonly connectTimeoutMs: number;
 
   private running = false;
@@ -167,15 +177,17 @@ export class DevconClient extends EventEmitter {
   private lastWriteAt = 0;
   private sleepTimer: NodeJS.Timeout | null = null;
   private sleepResolve: (() => void) | null = null;
+  private noopTimer: NodeJS.Timeout | null = null;
 
   constructor(opts: DevconOptions) {
     super();
     this.host = opts.host;
-    this.ports = opts.ports.length > 0 ? opts.ports : [29200, 29300];
+    this.ports = opts.ports.length > 0 ? opts.ports : [29200];
     this.bufferSize = Math.max(1, opts.bufferSize ?? 5000);
-    this.reconnectMs = opts.reconnectMs ?? 3000;
-    this.keepaliveMs = opts.keepaliveMs ?? 2000;
-    this.keepaliveTimeoutMs = opts.keepaliveTimeoutMs ?? 3000;
+    this.reconnect = opts.reconnect === true;
+    this.reconnectMs = opts.reconnectMs ?? RECONNECT_FLOOR_MS;
+    this.noopMs = Math.max(10, opts.noopMs ?? 2000);
+    this.quietMs = opts.quietMs ?? STOP_QUIET_MS;
     this.connectTimeoutMs = opts.connectTimeoutMs ?? 2000;
   }
 
@@ -183,20 +195,93 @@ export class DevconClient extends EventEmitter {
     if (this.running) return;
     this.running = true;
     this.setState('connecting');
-    this.loopPromise = this.loop().catch((e: unknown) => {
-      this.lastError = e instanceof Error ? e.message : String(e);
-    });
+    this.loopPromise = this.loop()
+      .catch((e: unknown) => {
+        this.lastError = e instanceof Error ? e.message : String(e);
+      })
+      .finally(() => {
+        // One attempt per start(): afterwards start() may be called again.
+        if (!this.reconnect) this.running = false;
+      });
   }
 
   async stop(): Promise<void> {
     this.running = false;
     this.wakeSleeper();
-    this.sock?.destroy();
+    const sock = this.sock;
+    if (sock && !sock.destroyed) {
+      if (this.state === 'connected') {
+        await this.waitQuiet();
+        this.closeGently(sock);
+      } else sock.destroy();
+    }
+    this.clearNoop();
     this.flushAll();
     const p = this.loopPromise;
     this.loopPromise = null;
     if (p) await p;
     this.setState('stopped');
+  }
+
+  /** Waits until no frame arrived for quietMs (closing while prints flow is a game-side race), at most STOP_CAP_MS. */
+  private async waitQuiet(): Promise<void> {
+    const start = Date.now();
+    while (Date.now() - start < STOP_CAP_MS) {
+      const idle = Date.now() - (this.lastFrameAt ?? 0);
+      if (idle >= this.quietMs) return;
+      await new Promise<void>((r) => setTimeout(r, Math.min(100, this.quietMs - idle)));
+    }
+  }
+
+  /** FIN first, then a hard close after a short grace in case the peer never answers. */
+  private closeGently(sock: net.Socket): void {
+    if (sock.destroyed) return;
+    sock.end();
+    const t = setTimeout(() => sock.destroy(), CLOSE_GRACE_MS);
+    t.unref();
+    sock.once('close', () => clearTimeout(t));
+  }
+
+  private clearNoop(): void {
+    if (this.noopTimer) clearTimeout(this.noopTimer);
+    this.noopTimer = null;
+  }
+
+  /** Schedules the next zero-byte packet noopMs after the last write of ours. */
+  private armNoop(sock: net.Socket): void {
+    this.clearNoop();
+    this.noopTimer = setTimeout(() => {
+      this.noopTimer = null;
+      if (this.sock !== sock || sock.destroyed || sock.writableEnded) return;
+      this.enqueueWrite(sock, Buffer.alloc(8)).catch(() => undefined);
+    }, this.noopMs);
+    this.noopTimer.unref();
+  }
+
+  /**
+   * Every write after the handshake (CMND and the zero-byte noop) goes through one chain with CMND_GAP_MS before
+   * and after, so two of them never arrive in one server read: the server only looks at the first dword.
+   */
+  private enqueueWrite(sock: net.Socket, frame: Buffer, requireConnected = false): Promise<void> {
+    const run = async (): Promise<void> => {
+      const wait = this.lastWriteAt + CMND_GAP_MS - Date.now();
+      if (wait > 0) await new Promise<void>((r) => setTimeout(r, wait));
+      if (this.sock !== sock || sock.destroyed || sock.writableEnded || (requireConnected && this.state !== 'connected')) {
+        throw new DevconError('NOT_CONNECTED', 'F8 console not reachable (game closed or Enhanced client)');
+      }
+      await new Promise<void>((resolve, reject) => {
+        this.lastWriteAt = Date.now();
+        sock.write(frame, (err) => {
+          if (err) reject(new DevconError('WRITE_FAILED', `devcon write failed: ${err.message}`));
+          else resolve();
+        });
+      });
+      this.lastWriteAt = Date.now();
+      this.armNoop(sock);
+    };
+    const p = this.sendChain.then(run);
+    this.sendChain = p.catch(() => undefined);
+    return p;
   }
 
   status(): DevconStatus {
@@ -269,25 +354,11 @@ export class DevconClient extends EventEmitter {
     } catch (e) {
       return Promise.reject(e);
     }
-    const run = async (): Promise<void> => {
-      const wait = this.lastWriteAt + CMND_GAP_MS - Date.now();
-      if (wait > 0) await new Promise<void>((r) => setTimeout(r, wait));
-      const s = this.sock;
-      if (this.state !== 'connected' || !s || s.destroyed) {
-        throw new DevconError('NOT_CONNECTED', 'F8 console not reachable (game closed or Enhanced client)');
-      }
-      await new Promise<void>((resolve, reject) => {
-        this.lastWriteAt = Date.now();
-        s.write(frame, (err) => {
-          if (err) reject(new DevconError('WRITE_FAILED', `devcon write failed: ${err.message}`));
-          else resolve();
-        });
-      });
-      this.lastWriteAt = Date.now();
-    };
-    const p = this.sendChain.then(run);
-    this.sendChain = p.catch(() => undefined);
-    return p;
+    const s = this.sock;
+    if (this.state !== 'connected' || !s || s.destroyed) {
+      return Promise.reject(new DevconError('NOT_CONNECTED', 'F8 console not reachable (game closed or Enhanced client)'));
+    }
+    return this.enqueueWrite(s, frame, true);
   }
 
   // -------------------------------------------------------------------------
@@ -295,6 +366,18 @@ export class DevconClient extends EventEmitter {
   // -------------------------------------------------------------------------
 
   private async loop(): Promise<void> {
+    if (!this.reconnect) {
+      // One attempt: the first port that accepts, then the session. No sleep, no retry.
+      for (const port of this.ports) {
+        if (!this.running) break;
+        const sock = await this.connectPort(port);
+        if (!sock) continue;
+        await this.runSession(sock, port);
+        break;
+      }
+      this.setState(this.running ? 'disconnected' : this.state);
+      return;
+    }
     let failures = 0;
     while (this.running) {
       let established = false;
@@ -302,10 +385,8 @@ export class DevconClient extends EventEmitter {
         if (!this.running) break;
         const sock = await this.connectPort(port);
         if (!sock) continue;
-        if (await this.runSession(sock, port)) {
-          established = true;
-          break;
-        }
+        established = await this.runSession(sock, port);
+        break;
       }
       if (!this.running) break;
       this.setState('disconnected');
@@ -361,34 +442,18 @@ export class DevconClient extends EventEmitter {
     return new Promise((resolve) => {
       const decoder = new FrameDecoder();
       let gotAinf = false;
-      let kaTimer: NodeJS.Timeout | undefined;
-      let deadTimer: NodeJS.Timeout | undefined;
       this.sock = sock;
       this.port = port;
       this.channelNames.clear();
       this.commands = 0;
       this.processInfo = undefined;
 
-      const clearTimers = (): void => {
-        clearTimeout(kaTimer);
-        clearTimeout(deadTimer);
-      };
-      const arm = (): void => {
-        clearTimers();
-        kaTimer = setTimeout(() => {
-          sock.write(encodePpcr());
-          deadTimer = setTimeout(() => {
-            this.lastError = 'keepalive timeout';
-            sock.destroy();
-          }, this.keepaliveTimeoutMs);
-        }, this.keepaliveMs);
-      };
       const handshakeTimer = setTimeout(() => {
         if (!gotAinf) {
           this.lastError = `no AINF from ${this.host}:${port} (not a FiveM devcon?)`;
-          sock.destroy();
+          this.closeGently(sock);
         }
-      }, Math.max(this.keepaliveTimeoutMs, 1000));
+      }, HANDSHAKE_TIMEOUT_MS);
 
       sock.setKeepAlive(true, 10000);
       sock.on('error', (e: NodeJS.ErrnoException) => {
@@ -409,16 +474,17 @@ export class DevconClient extends EventEmitter {
             }
           } else this.handleFrame(f);
         }
-        if (gotAinf && frames.length > 0) arm();
         if (decoder.error) {
           this.lastError = decoder.error;
-          sock.destroy();
+          this.closeGently(sock);
         }
       });
       sock.on('close', () => {
         clearTimeout(handshakeTimer);
-        clearTimers();
-        if (this.sock === sock) this.sock = null;
+        if (this.sock === sock) {
+          this.sock = null;
+          this.clearNoop();
+        }
         this.flushAll();
         if (gotAinf) {
           logErr('devcon connection lost');
@@ -426,7 +492,12 @@ export class DevconClient extends EventEmitter {
         }
         resolve(gotAinf);
       });
-      sock.write(encodePpcr());
+      // The one and only PPCR of this connection, the first bytes we send.
+      this.lastWriteAt = Date.now();
+      sock.write(encodePpcr(), () => {
+        this.lastWriteAt = Date.now();
+        if (this.sock === sock) this.armNoop(sock);
+      });
     });
   }
 

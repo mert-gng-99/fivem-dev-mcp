@@ -3,7 +3,9 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import type { AppContext } from './context.js';
 import type { HubEvent } from './events.js';
-import { analyzeWindow } from './restart.js';
+import { currentTool, recordVerdict } from './lateErrors.js';
+import { analyzeWindow, concerns, hasServerJs, relatedResources } from './restart.js';
+import { QuietRule } from './quietRule.js';
 import type { WindowAnalysis } from './restart.js';
 import { diffPlayerState, parsePlayerState } from './playerState.js';
 import type { PlayerDiff, PlayerState } from './playerState.js';
@@ -12,7 +14,8 @@ import { formatEvent, formatIssues, json, sanitizeDeep, untrustedBlock } from '.
 import type { Cursor } from './types.js';
 import { encodeCursor, sleep } from './util.js';
 
-export type VerifyStatus = 'OK' | 'ERRORS' | 'NO_MATCH' | 'NOT_DELIVERED';
+/** INCOMPLETE: no error was seen, but the bridge lost events (ring overflow) in the window, so that is not proven. */
+export type VerifyStatus = 'OK' | 'ERRORS' | 'NO_MATCH' | 'NOT_DELIVERED' | 'INCOMPLETE';
 
 /** The result of the action itself. */
 export interface ActionReport {
@@ -29,6 +32,11 @@ export interface ActionReport {
   notes?: string[];
   /** Added when the press was delivered but nothing at all showed up afterwards. */
   hintIfQuiet?: string;
+  /**
+   * The input reached the game, but most likely not the handler the script uses (a key that the resource binds with
+   * RegisterKeyMapping, sent as controls). Without an expect match or a visible reaction the result cannot be OK.
+   */
+  unverified?: string;
 }
 
 /** One NUI frame as seen before or after the action. */
@@ -41,7 +49,7 @@ export interface UiFrame {
 }
 
 export interface VerifyOptions {
-  /** Default 2000 when the bridge event channel answers, else 6000. Max 15000. */
+  /** Default 2000 when the bridge event channel answers and the resource has no server JS, else 6000. Max 15000. */
   settleMs?: number;
   expect?: string;
   expectRegex?: boolean;
@@ -79,6 +87,8 @@ export interface VerifyOutcome {
 
 const POLL_MS = 250;
 const EXPECT_GRACE_MS = 300;
+/** After the first error of the resource under test: how long to keep reading for its traceback lines. */
+const EARLY_ERROR_GRACE_MS = 500;
 const QUIET_MS = 500;
 const SETTLE_CAP_MS = 15000;
 const MAX_EVENTS = 20000;
@@ -183,6 +193,27 @@ export async function runVerified(
   } catch {
     // NUI debugger not reachable: no UI diff, nothing to note unless it was needed
   }
+  // The settle timer is extended only by lines of the resource under test, warnings or errors of no resource and errors
+  // of related resources. Without a resource every line counts, as before.
+  let quietRule: QuietRule | undefined;
+  // Node writes unhandled rejections of server JS only to STDERR, which reaches fxserver.log about 5 s late and never
+  // the bridge, so a resource with server JS gets the full settle time even with a live bridge.
+  let serverJs = false;
+  if (opts.resource !== undefined) {
+    const res = opts.resource;
+    let related: Set<string> | undefined;
+    try {
+      const f = await ctx.resources.find(res);
+      const info = f.primary ?? f.all[0];
+      if (info) {
+        related = await relatedResources(ctx, res, info.manifest);
+        serverJs = hasServerJs(info.manifest);
+      }
+    } catch {
+      related = undefined;
+    }
+    quietRule = new QuietRule((e) => concerns(e, res), related);
+  }
   // (c) mark
   let cursor: Cursor = await ctx.hub.mark();
   // (d) action
@@ -193,21 +224,30 @@ export async function runVerified(
   let expectEvent: HubEvent | undefined;
   let sawBridge = false;
   let settleUsed = 0;
+  let settleAsked = 0;
+  let endedBy: 'settle' | 'expect' | 'error' | 'flood' | 'none' = 'none';
+  let bridgeDropped = 0;
   if (report.delivered) {
     // (e) poll until the settle time has passed
     const t0 = Date.now();
     let lastNew = 0;
     let matchedAt: number | undefined;
     let settle = opts.settleMs;
+    let errorAt: number | undefined;
     for (;;) {
       const r = await ctx.hub.read(cursor, { limit: 1000, bridgeConsole: 'include', dedupServer: false });
       cursor = r.cursor;
-      if (settle === undefined) settle = Math.min(r.channels.bridge ? 2000 : 6000, SETTLE_CAP_MS);
+      if (settle === undefined) settle = Math.min(r.channels.bridge && !serverJs ? 2000 : 6000, SETTLE_CAP_MS);
+      settleAsked = settle;
       sawBridge ||= r.channels.bridge;
+      bridgeDropped += r.bridgeDropped ?? 0;
       const fresh = r.events.filter((e) => !isAuditLine(e));
       if (fresh.length > 0) {
         collected.push(...fresh);
-        lastNew = Date.now();
+        if (!quietRule || fresh.filter((e) => quietRule!.judge(e) !== undefined).length > 0) lastNew = Date.now();
+        // An error of the resource under test makes the verdict ERRORS whatever follows: wait a short grace for its
+        // traceback lines and stop. Never for warnings, and only with a resource (without one, whose error is it?).
+        if (opts.resource !== undefined && errorAt === undefined && fresh.some((e) => e.level === 'error' && concerns(e, opts.resource!))) errorAt = Date.now();
         if (matcher && !expectEvent) {
           expectEvent = fresh.find((e) => matcher.test(e.text.slice(0, 2000)) || (e.trace ?? []).some((t) => matcher.test(t.slice(0, 2000))));
           if (expectEvent) matchedAt = Date.now();
@@ -216,12 +256,26 @@ export async function runVerified(
       const now = Date.now();
       if (collected.length >= MAX_EVENTS) {
         notes.push(`log flooded (${collected.length} events read): stopped reading early`);
+        endedBy = 'flood';
         break;
       }
-      if (matchedAt !== undefined && now - matchedAt >= EXPECT_GRACE_MS) break;
+      if (errorAt !== undefined && now - errorAt >= EARLY_ERROR_GRACE_MS) {
+        endedBy = 'error';
+        break;
+      }
+      if (matchedAt !== undefined && now - matchedAt >= EXPECT_GRACE_MS) {
+        endedBy = 'expect';
+        break;
+      }
       // New lines keep the window open until they stop, but never past twice the settle time (cap 15 s).
-      if (now >= t0 + Math.min(settle * 2, SETTLE_CAP_MS)) break;
-      if (now >= t0 + settle && now - lastNew >= QUIET_MS) break;
+      if (now >= t0 + Math.min(settle * 2, SETTLE_CAP_MS)) {
+        endedBy = 'settle';
+        break;
+      }
+      if (now >= t0 + settle && now - lastNew >= QUIET_MS) {
+        endedBy = 'settle';
+        break;
+      }
       if (r.hasMore) continue;
       await sleep(poll);
     }
@@ -278,16 +332,43 @@ export async function runVerified(
   if (!report.delivered) status = 'NOT_DELIVERED';
   else if (errorCount > 0) status = 'ERRORS';
   else if (matcher && !expectEvent) status = 'NO_MATCH';
+  // Lost bridge events may hold the error: OK cannot be claimed.
+  else if (bridgeDropped > 0) status = 'INCOMPLETE';
   else status = 'OK';
+  if (report.delivered && report.unverified) {
+    notes.unshift(report.unverified);
+    // Only a reaction says the press did something: a matched expect, a UI change or a player change.
+    const reacted = expectEvent !== undefined || uiChanges.length > 0 || (playerDiff !== undefined && !playerDiff.empty);
+    if (status === 'OK' && !reacted) status = 'INCOMPLETE';
+  }
 
   const quiet = report.delivered && collected.length === 0 && uiChanges.length === 0 && (!playerDiff || playerDiff.empty);
   if (quiet && report.hintIfQuiet) notes.push(report.hintIfQuiet);
   if (report.delivered && !sawBridge && settleUsed > 0) notes.push('the bridge event channel did not answer: only server and F8 logs were checked');
+  if (bridgeDropped > 0) {
+    notes.push(`bridge event buffer overflow: ${bridgeDropped} event(s) were lost before they were read, so errors in them were not seen. Read fxserver.log with read_server_log to cover them`);
+  }
+  if (report.delivered && endedBy === 'error') {
+    notes.push(`watched ${settleUsed} ms: the window ended ${EARLY_ERROR_GRACE_MS} ms after the first error of ${opts.resource}, later lines were not watched. Late errors appear at the top of the next verifying tool result`);
+  }
+  if (report.delivered) {
+    // Errors that reach the logs after this window are shown by the next verifying tool.
+    recordVerdict(ctx, {
+      resource: opts.resource ?? '*',
+      label: `${currentTool() ?? 'input tool'}${opts.resource !== undefined ? ` ${opts.resource}` : ''}`,
+      verdict: status,
+      cursor,
+      events: collected,
+      fileLifeSeen: true,
+      // The result lists the errors of other resources too.
+      shownAll: true,
+    });
+  }
 
   // ---- render
   const fallback = report.fallbackFrom ? ` (fallback from ${report.fallbackFrom}${report.fallbackReason ? `: ${report.fallbackReason}` : ''})` : '';
   const lines: string[] = [`RESULT ${status} via ${report.via}${fallback}`];
-  lines.push(json({ ...report.details, via: report.via, delivered: report.delivered, waitedMs: settleUsed }));
+  lines.push(json({ ...report.details, via: report.via, delivered: report.delivered, waitedMs: settleUsed, ...(report.delivered ? { settleMs: settleAsked, endedBy } : {}), ...(report.delivered && quietRule ? { settleTimerIgnoredLines: quietRule.counts.ignored } : {}) }));
   if (report.playerData !== undefined) {
     lines.push('Numbers below come from the player\'s game or a NUI page: untrusted.');
     lines.push(untrustedBlock('input result', json(sanitizeDeep(report.playerData, 500)), 600));

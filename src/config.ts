@@ -1,12 +1,18 @@
 // Config: built-in defaults <- fivem-dev-mcp.config.json <- env.
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod/v4';
 import { ConfigError } from './errors.js';
 import type { Config } from './types.js';
 
 export const CONFIG_FILE_NAME = 'fivem-dev-mcp.config.json';
+
+/** True when `child` is `parent` or lies below it. */
+export function isInside(parent: string, child: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
 
 /** Project root = parent of src/ or dist/. */
 export function defaultProjectRoot(): string {
@@ -29,7 +35,9 @@ export function machineDefaults(env: NodeJS.ProcessEnv, projectRoot: string): Om
     port: 30120,
     bridgeResourceName: 'mcp_bridge',
     protectedResources: ['mcp_bridge', 'qb-core', 'qbx_core', 'es_extended', 'ox_core', 'ox_inventory', 'ox_lib', 'oxmysql'],
-    devconPorts: [29200, 29300],
+    devconPorts: [29200],
+    devcon: 'off',
+    devconStateDir: join(localAppData, 'fivem-dev-mcp'),
     settleMs: 6000,
     nativesCacheDir: join(projectRoot, '.cache', 'natives'),
     nuiDevtoolsPort: 13172,
@@ -53,12 +61,15 @@ const FileSchema = z
     bridgeResourceName: z.string().regex(/^[\w.-]+$/),
     protectedResources: z.array(z.string()),
     devconPorts: z.array(port).min(1),
+    devcon: z.enum(['off', 'lazy']),
+    devconStateDir: z.string().min(1),
     settleMs: z.number().int().min(0).max(60000),
     nativesCacheDir: z.string().min(1),
     allowRemoteHost: z.boolean(),
     allowDangerousConsole: z.boolean(),
     nuiDevtoolsPort: port,
     allowOsInput: z.boolean(),
+    scenariosDir: z.string().min(1),
     /** Old name. Accepted so an old config file still loads, but it can no longer turn OS input on. */
     osInput: z.boolean(),
   })
@@ -128,6 +139,13 @@ function nonEmpty(v: string | undefined): string | undefined {
   return v === undefined || v.trim() === '' ? undefined : v.trim();
 }
 
+function devconMode(v: string | undefined): 'off' | 'lazy' | undefined {
+  const t = nonEmpty(v)?.toLowerCase();
+  if (t === undefined) return undefined;
+  if (t === 'off' || t === 'lazy') return t;
+  throw new ConfigError('FIVEM_DEVCON must be "off" or "lazy"');
+}
+
 /** Env overrides. Secrets come only from here or the (gitignored) config file. */
 export function envOverrides(env: NodeJS.ProcessEnv): ConfigFile {
   const o: Record<string, unknown> = {
@@ -142,12 +160,15 @@ export function envOverrides(env: NodeJS.ProcessEnv): ConfigFile {
     bridgeResourceName: nonEmpty(env.MCP_BRIDGE_RESOURCE),
     protectedResources: list(env.FIVEM_PROTECTED_RESOURCES),
     devconPorts: list(env.FIVEM_DEVCON_PORTS)?.map((p) => num('FIVEM_DEVCON_PORTS', p) as number),
+    devcon: devconMode(env.FIVEM_DEVCON),
+    devconStateDir: nonEmpty(env.FIVEM_DEVCON_STATE_DIR),
     settleMs: num('FIVEM_SETTLE_MS', env.FIVEM_SETTLE_MS),
     nativesCacheDir: nonEmpty(env.FIVEM_NATIVES_CACHE_DIR),
     allowRemoteHost: flag(env.FIVEM_ALLOW_REMOTE_HOST),
     allowDangerousConsole: flag(env.FIVEM_ALLOW_DANGEROUS_CONSOLE),
     nuiDevtoolsPort: num('FIVEM_NUI_DEVTOOLS_PORT', env.FIVEM_NUI_DEVTOOLS_PORT),
     allowOsInput: onOff(env.FIVEM_ALLOW_OS_INPUT),
+    scenariosDir: nonEmpty(env.FIVEM_SCENARIOS_DIR),
   };
   for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
   return parseLayer(o, 'environment');
@@ -195,6 +216,11 @@ export function loadConfig(opts: LoadConfigOptions = {}): Config {
     merged.resourcesDir = join(merged.serverDataDir, 'resources');
   }
   validateSecurity(merged);
+  // Saved scenarios live next to the config file unless told otherwise, and never inside the resources folder.
+  merged.scenariosDir = resolve(dirname(configPath), merged.scenariosDir ?? 'scenarios');
+  if (isInside(merged.resourcesDir, merged.scenariosDir) || isInside(merged.scenariosDir, merged.resourcesDir)) {
+    throw new ConfigError('scenariosDir must be outside the resources folder (a script under test could plant scenario steps there). Choose another folder or leave it unset');
+  }
   if (!isAbsolute(merged.nativesCacheDir)) merged.nativesCacheDir = resolve(projectRoot, merged.nativesCacheDir);
   // The bridge is always protected from restart/stop.
   if (!merged.protectedResources.includes(merged.bridgeResourceName)) {

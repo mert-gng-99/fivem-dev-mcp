@@ -5,28 +5,14 @@ import { guardCommandCtx, runConsole } from '../console.js';
 import type { AppContext } from '../context.js';
 import { FivemMcpError } from '../errors.js';
 import { restartAndVerify } from '../restart.js';
-import type { Issue } from '../restart.js';
 import { frameworkLine, getStatus } from '../status.js';
-import { defineTool, json, ok, sanitizeDeep, untrustedBlock } from './common.js';
+import { clipOutput, defineTool, json, ok, untrustedBlock } from './common.js';
+import { executeScenario, prepareThen, thenShape } from './scenarioTools.js';
+import { renderRestart } from './restartRender.js';
 
 const resourceName = z.string().regex(/^[\w.-]+$/, 'resource name: letters, digits, _ . -');
 
-/**
- * Issues of other resources (duplicate folders, missing manifests and the like that "refresh" prints on every run)
- * as a count and the first 3 lines, errors first. They repeat on every restart and are rarely about the change.
- */
-export function summarizeUnrelated(list: Issue[]): { total: number; errors: number; warnings: number; first: string[]; more: string } | [] {
-  if (list.length === 0) return [];
-  const errors = list.filter((i) => i.level === 'error');
-  const ordered = [...errors, ...list.filter((i) => i.level !== 'error')];
-  return {
-    total: list.length,
-    errors: errors.length,
-    warnings: list.length - errors.length,
-    first: ordered.slice(0, 3).map((i) => `${i.level}${i.resource ? ` ${i.resource}` : ''}: ${i.text.replace(/\s+/g, ' ').slice(0, 160)}`),
-    more: 'pass verbose true to list them all',
-  };
-}
+export { summarizeUnrelated } from './restartRender.js';
 
 export function registerServerTools(server: McpServer, ctx: AppContext): void {
   defineTool(
@@ -37,7 +23,7 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
       title: 'Environment status',
       description:
         'Call first in a session, or when another tool reports that something is unreachable. Shows whether FXServer is up, ' +
-        'RCON, the mcp_bridge resource, the F8 console (devcon) connection, player count, log files, and a "missing" list of ' +
+        'RCON, the mcp_bridge resource, the client log and the F8 socket mode, player count, log files, and a "missing" list of ' +
         'setup steps the user still has to do.',
       input: z.object({}),
       readOnly: true,
@@ -58,10 +44,11 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Restart a resource and verify it',
       description:
-        'Use after every edit to a resource. Lua syntax pre-check (no restart if it fails), then refresh + ensure via RCON ' +
+        'Use after every edit to a resource. It includes the Lua syntax check (no separate lua_check call; no restart if it fails), then refresh + ensure via RCON ' +
         '(bridge fallback), waits for "Started resource", lets logs settle (txAdmin flushes fxserver.log every ~5 s), and ' +
         'returns PASS/FAIL/TIMEOUT with this resource\'s errors resolved to file:line plus code context. Errors of other ' +
-        'resources are counted separately as "unrelated" (a count and the first 3 lines, verbose true for all). If the game is not connected the verdict covers the server side only. ' +
+        'resources are counted separately as "unrelated" (a count and the first 3 lines, verbose true for all). If there is no client log or no player in game the verdict covers the server side only. ' +
+        'The result states the log window it watched and its timings (phaseMs). then runs a scenario (a saved name or inline steps, see run_scenario) right after a PASS, so edit, restart and test is one call (a first restart step of the same resource reuses this restart). With then this tool also sends input to the game (keys, NUI clicks and typing, teleports) and reads the player, under the same dev gate, input lock and rate limit as the input tools. A short window is used only after an earlier restart proved that the bridge channel delivers everything fxserver.log has, never for the first restart of a session or a resource with server JS, and thorough true forces the full one. With a player in game, a PASS also needs the client to report its own start of the resource, else the status is INCOMPLETE. A FAIL ends early once an error of the new instance is certain, and a start that hangs after "Starting" is reported before the timeout. Errors that arrive after the result are shown at the top of the next verifying tool result. ' +
         'PASS means the resource started without errors. Code in event handlers and key handlers only runs when the event fires, so trigger it (press_key, nui_click, exec_lua) to test it. ' +
         'Protected resources (config.protectedResources) are refused unless force=true; the bridge itself is always refused.',
       input: z.object({
@@ -69,26 +56,30 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
         timeoutMs: z.number().int().min(1000).max(120000).optional().describe('Max wait for the start signal. Default 20000'),
         settleMs: z.number().int().min(0).max(60000).optional().describe('Quiet period after start. Default 6000 (log flush is 5 s)'),
         runTests: z.boolean().optional().describe('Run the resource\'s MCPTest tests via the bridge after a PASS'),
+        thorough: z.boolean().optional().describe('Force the full quiet window (settleMs) even when the session self-check would allow the shorter bridge-based one. The result always names the window it watched'),
         force: z.boolean().optional().describe('Allow a protected resource (never the bridge)'),
         verbose: z.boolean().optional().describe('List every unrelated issue in full. Default false: a count and the first 3 lines'),
+        then: thenShape.optional().describe('Run a scenario right after a PASS: {"scenario":"saved name"} or {"steps":[...]} (same steps as run_scenario). Skipped when the restart is not a PASS. Checked before the restart'),
       }),
       destructive: true,
     },
     async (a) => {
+      // A scenario that cannot run is found before anything is restarted.
+      const then = a.then ? await prepareThen(ctx, a.resource, a.then) : undefined;
       const r = await restartAndVerify(ctx, {
         resource: a.resource,
         ...(a.timeoutMs !== undefined ? { timeoutMs: a.timeoutMs } : {}),
         ...(a.settleMs !== undefined ? { settleMs: a.settleMs } : {}),
         ...(a.runTests !== undefined ? { runTests: a.runTests } : {}),
+        ...(a.thorough !== undefined ? { thorough: a.thorough } : {}),
         ...(a.force !== undefined ? { force: a.force } : {}),
       });
-      const head =
-        `${r.status}: ${r.resource} ` +
-        (r.started ? `started (signal via ${r.startSignal})` : 'not started') +
-        `, ${r.errors.length + (r.omitted?.errors ?? 0)} error(s), ${r.warnings.length + (r.omitted?.warnings ?? 0)} warning(s), ` +
-        `${r.unrelated.length} unrelated. ${r.coverage}`;
-      const shown = a.verbose === true ? r : { ...r, unrelated: summarizeUnrelated(r.unrelated) };
-      return ok(`${head}\n\n${untrustedBlock('restart_and_verify result (log excerpts inside)', json(sanitizeDeep(shown)), 4200)}`);
+      const text = renderRestart(r, a.verbose === true);
+      if (!then) return ok(text);
+      if (r.status !== 'PASS') return ok(`${text}\n\nthen: skipped, the restart status is ${r.status}. The scenario runs only after a PASS.`);
+      // A first scenario step that restarts the same resource reuses this restart instead of a second one.
+      const s = await executeScenario(ctx, then, { priorRestart: r, ...(a.then?.screenshotOnFail !== undefined ? { screenshotOnFail: a.then.screenshotOnFail } : {}) });
+      return { content: [{ type: 'text' as const, text: clipOutput(`${text}\n\nthen: ${s.status}\n${s.text}`) }, ...s.images.map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }))] };
     },
   );
 

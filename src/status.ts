@@ -20,9 +20,9 @@ export interface StatusReport {
     /** From GET /ping; absent for an old bridge. */
     framework?: { name?: string; version?: string | null; inventory?: string | null; ready?: boolean; forced?: boolean };
   };
-  devcon: { state: string; port?: number; game?: string; lastError?: string };
+  devcon: { mode?: string; state: string; note?: string; port?: number; game?: string; lastError?: string };
   serverLog: { path: string; exists: boolean; ageSec?: number };
-  clientLog: { latest: string | null };
+  clientLog: { latest: string | null; ageSec?: number };
   /** Presence only, values are never read out. */
   serverCfg: {
     path: string;
@@ -209,7 +209,9 @@ export async function getStatus(ctx: AppContext): Promise<StatusReport> {
   }
 
   const ds = ctx.devcon.status();
-  const devcon: StatusReport['devcon'] = { state: ds.state };
+  const gs = ctx.devconGate.status();
+  const devcon: StatusReport['devcon'] = { mode: gs.mode, state: gs.mode === 'off' || gs.state === 'stood_down' ? gs.state : ds.state === 'connected' ? 'connected' : gs.state };
+  if (gs.note) devcon.note = gs.note;
   if (ds.port !== undefined) devcon.port = ds.port;
   if (ds.processInfo) devcon.game = `${ds.processInfo.appName} (${ds.processInfo.gameName})`;
   if (ds.lastError) devcon.lastError = ds.lastError;
@@ -222,7 +224,14 @@ export async function getStatus(ctx: AppContext): Promise<StatusReport> {
   } catch {
     // reported below
   }
-  const clientLog = { latest: await ctx.clientLog.latestFile() };
+  const clientLog: StatusReport['clientLog'] = { latest: await ctx.clientLog.latestFile() };
+  if (clientLog.latest) {
+    try {
+      clientLog.ageSec = Math.round((Date.now() - (await stat(clientLog.latest)).mtimeMs) / 1000);
+    } catch {
+      // vanished
+    }
+  }
   const serverCfg = await inspectServerCfg(join(config.serverDataDir, 'server.cfg'), config.bridgeResourceName);
 
   // Prerequisites, most blocking first.
@@ -242,7 +251,9 @@ export async function getStatus(ctx: AppContext): Promise<StatusReport> {
     missing.push(`server.cfg is missing ${!serverCfg.bridgeToken ? '`set mcp_bridge_token ...` ' : ''}${!serverCfg.ensuresBridge ? `\`ensure ${config.bridgeResourceName}\`` : ''}`.trim());
   }
   if (!serverLog.exists) missing.push(`fxserver.log not found at ${config.fxserverLogPath}: set fxserverLogPath (FIVEM_SERVER_LOG).`);
-  if (ds.state !== 'connected') missing.push('Game not connected to the F8 console (devcon). Use launch_client and join to test client scripts.');
+  if (bridge.ok && players.count === 0) {
+    missing.push('No player in game: client scripts are not covered. Use launch_client and join.');
+  }
 
   const warnings = securityWarnings(ctx, serverCfg, security);
   if (bridgePlayer === false) warnings.push('bridge is outdated: copy resource/mcp_bridge and ensure it');

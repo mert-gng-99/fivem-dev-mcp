@@ -26,7 +26,7 @@
   const input = document.getElementById('st-input');
   const status = document.getElementById('st-status');
   function post(name, data) {
-    return fetch('https://mcp_selftest/' + name, {
+    return fetch('https://' + GetParentResourceName() + '/' + name, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
       body: JSON.stringify(data || {})

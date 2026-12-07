@@ -137,7 +137,7 @@ It does not try to protect against someone who already has the token, the RCON p
 - Results of `exec_lua` on a client and client test results come from the player's game. A modified client can
   return anything. The bridge limits their size and marks them, but cannot make them true.
 - The token lock and the trusted address list live in server memory. Restarting the bridge resets them.
-- The F8 console port the client opens is not an official API and has no authentication of its own.
+- The F8 console port the client opens is not an official API and has no authentication of its own. Attaching to it can crash the game (see the README), so it is off by default (`devcon`: `off`). In `lazy` mode only one process holds it, and only on 127.0.0.1.
 - The NUI debugger port (`nui_devtools`, 13172 by default) has no authentication either. While it is open, any
   program on the PC can read and drive the game UI. Close the game or restart it to close the port.
 - Input tool results come from the player's game (the `seen` table, the NUI focus flag, page text). A modified client

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -75,6 +75,42 @@ describe('press_key tool', () => {
     expect(t.split('\n')[0]).toBe('RESULT OK via control');
     expect(t).toMatch(/<<<UNTRUSTED_LOG nonce=[0-9a-f]+ input result>>>/);
     expect(t).toContain('"justPressed": true');
+  });
+
+  it('a key the resource binds with RegisterKeyMapping is not OK when sent as controls (live: F6 said OK, the handler never ran)', async () => {
+    const dir = join(tmp, 'keyres');
+    mkdirSync(join(dir, 'client'), { recursive: true });
+    writeFileSync(join(dir, 'client', 'c.lua'), "RegisterCommand('+trapkey', function() error('x') end, false)\nRegisterKeyMapping('+trapkey', Lang:t('desc', { a = 1 }), 'keyboard', 'F6')\n");
+    const info = { name: 'keyres', dir, loadable: true, categories: [], manifest: { dependencies: [], clientScripts: ['client/c.lua'], serverScripts: [], sharedScripts: [] } };
+    const resources = { resolveLocation: async () => ({ exists: false }), find: async () => ({ primary: info, all: [info] }), list: async () => [info] };
+    const ctx = ctxFor({ resources });
+    const r = text(await call(ctx, 'press_key', { key: 'F6', resource: 'keyres', settleMs: 20 }));
+    expect(r.split('\n')[0]).toBe('RESULT INCOMPLETE via control');
+    expect(r).toMatch(/binds F6 with RegisterKeyMapping \("\+trapkey" \(client\/c\.lua\)\)/);
+    expect(r).toMatch(/Press it with command "\+trapkey"/);
+    // Another key of the same resource, and the command form, stay as before.
+    resetInputState();
+    expect(text(await call(ctx, 'press_key', { key: 'E', resource: 'keyres', settleMs: 20 })).split('\n')[0]).toBe('RESULT OK via control');
+    resetInputState();
+    expect(text(await call(ctx, 'press_key', { command: '+trapkey', resource: 'keyres', settleMs: 20 })).split('\n')[0]).toBe('RESULT OK via command');
+  });
+
+  it('a resource with server JS gets the full 6 s settle, node errors reach only fxserver.log about 5 s late', async () => {
+    const info = { name: 'jsres', dir: join(tmp, 'jsres'), loadable: true, categories: [], manifest: { dependencies: [], clientScripts: [], serverScripts: ['server.js'], sharedScripts: [] } };
+    const resources = { resolveLocation: async () => ({ exists: false }), find: async () => ({ primary: info, all: [info] }), list: async () => [info] };
+    const r = text(await call(ctxFor({ resources }), 'press_key', { key: 'E', resource: 'jsres' }));
+    expect(r).toContain('"settleMs": 6000');
+  }, 15_000);
+
+  it('parses key mappings with either quote style and the mapper key names', async () => {
+    const { parseKeyMappings, mapperNames } = await import('../src/keyMappings.js');
+    const t = `RegisterKeyMapping("openinv", "Open", "keyboard", "tab")\nRegisterKeyMapping('+aim', 'Aim', 'mouse_button', 'MOUSE_RIGHT')\nRegisterKeyMapping('x', 'y', 'pad_analogbutton', 'L1')`;
+    expect(parseKeyMappings(t, 'a.lua')).toEqual([
+      { command: 'openinv', key: 'TAB', file: 'a.lua' },
+      { command: '+aim', key: 'MOUSE_RIGHT', file: 'a.lua' },
+    ]);
+    expect(mapperNames('ENTER')).toContain('RETURN');
+    expect(mapperNames('MOUSE2')).toEqual(['MOUSE_RIGHT']);
   });
 
   it('INPUT_DENIED text tells the agent not to look for a way around it', async () => {
@@ -363,7 +399,7 @@ describe('player tool input and gates', () => {
 describe('status input section', () => {
   it('shows the bridge feature, the debugger and OS input state, each failing softly', async () => {
     const config = loadConfig({ env: { FIVEM_OS_INPUT: '0', MCP_BRIDGE_TOKEN: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718' }, projectRoot: tmp, configPath: 'C:/nope/missing.json' });
-    const ctx = ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ server: 'x' }) })) as unknown as typeof fetch, rcon: { send: async () => '' }, devcon: { status: () => ({ state: 'idle' }) }, clientLog: { latestFile: async () => null } }, { ping: async () => ({ ...PING, features: ['player'] }) });
+    const ctx = ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ server: 'x' }) })) as unknown as typeof fetch, rcon: { send: async () => '' }, devcon: { status: () => ({ state: 'idle' }) }, devconGate: { status: () => ({ mode: 'off', state: 'disabled', note: 'off' }) }, clientLog: { latestFile: async () => null } }, { ping: async () => ({ ...PING, features: ['player'] }) });
     const s = await getStatus(ctx);
     expect(s.input.bridgeInput).toBe(false);
     expect(s.input.nuiDevtools.ok).toBe(false);
@@ -376,7 +412,7 @@ describe('status input section', () => {
     const world = makeWorld();
     const log = newLog();
     const config = loadConfig({ env: { FIVEM_OS_INPUT: '0' }, projectRoot: tmp, configPath: 'C:/nope/missing.json' });
-    const ctx = ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({}) })) as unknown as typeof fetch, devcon: { status: () => ({ state: 'idle' }) }, clientLog: { latestFile: async () => null }, nuiFactory: () => new NuiDevtools({ port: world.port, fetchImpl: fakeFetch(world, log), WebSocketImpl: fakeWebSocket(world, log) }) });
+    const ctx = ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({}) })) as unknown as typeof fetch, devcon: { status: () => ({ state: 'idle' }) }, devconGate: { status: () => ({ mode: 'off', state: 'disabled', note: 'off' }) }, clientLog: { latestFile: async () => null }, nuiFactory: () => new NuiDevtools({ port: world.port, fetchImpl: fakeFetch(world, log), WebSocketImpl: fakeWebSocket(world, log) }) });
     const s = await getStatus(ctx);
     expect(s.input.nuiDevtools).toMatchObject({ ok: true });
     expect(s.input.nuiDevtools.browser).toMatch(/CitizenFX/);
@@ -386,7 +422,7 @@ describe('status input section', () => {
 describe('status framework line and outdated bridge', () => {
   const statusCtx = (ping: unknown) => {
     const config = loadConfig({ env: { FIVEM_OS_INPUT: '0', MCP_BRIDGE_TOKEN: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718' }, projectRoot: tmp, configPath: 'C:/nope/missing.json' });
-    return ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ server: 'x' }) })) as unknown as typeof fetch, rcon: { send: async () => '' }, devcon: { status: () => ({ state: 'idle' }) }, clientLog: { latestFile: async () => null } }, { ping: async () => ping });
+    return ctxFor({ config, fetchImpl: (async () => ({ ok: true, status: 200, json: async () => ({ server: 'x' }) })) as unknown as typeof fetch, rcon: { send: async () => '' }, devcon: { status: () => ({ state: 'idle' }) }, devconGate: { status: () => ({ mode: 'off', state: 'disabled', note: 'off' }) }, clientLog: { latestFile: async () => null } }, { ping: async () => ping });
   };
 
   it('shows the framework line and no warning for a ready bridge', async () => {
