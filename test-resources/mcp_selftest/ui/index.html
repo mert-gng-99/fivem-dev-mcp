@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mcp_selftest</title>
+<style>
+  html, body { margin: 0; background: transparent; font-family: sans-serif; }
+  #panel { display: none; position: absolute; left: 35%; top: 30%; width: 30%; padding: 24px;
+           background: #1d2433; color: #fff; border: 3px solid #4da3ff; border-radius: 10px; }
+  #panel.open { display: block; }
+  button { font-size: 28px; padding: 12px 24px; margin: 8px 0; }
+  input { font-size: 28px; width: 95%; padding: 8px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h2>MCP selftest panel</h2>
+  <button id="st-button">Test button</button>
+  <button id="st-reward">Ödül al</button>
+  <br>
+  <input id="st-input" type="text" placeholder="type here" autocomplete="off">
+  <div id="st-status">idle</div>
+</div>
+<script>
+  const panel = document.getElementById('panel');
+  const input = document.getElementById('st-input');
+  const status = document.getElementById('st-status');
+  function post(name, data) {
+    return fetch('https://mcp_selftest/' + name, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify(data || {})
+    });
+  }
+  window.addEventListener('message', (e) => {
+    if (e.data && e.data.action === 'open') {
+      panel.classList.add('open');
+      input.value = '';
+      status.textContent = 'open';
+    } else if (e.data && e.data.action === 'reward') {
+      status.textContent = e.data.text;
+    } else if (e.data && e.data.action === 'close') {
+      panel.classList.remove('open');
+    }
+  });
+  document.getElementById('st-button').addEventListener('click', () => {
+    status.textContent = 'clicked';
+    post('buttonClicked');
+  });
+  document.getElementById('st-reward').addEventListener('click', () => {
+    status.textContent = 'claiming...';
+    post('claimReward');
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') post('textSubmitted', { text: input.value });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') post('close');
+  });
+</script>
+</body>
+</html>

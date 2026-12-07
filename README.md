@@ -1,0 +1,676 @@
+# fivem-dev-mcp
+
+![license MIT](https://img.shields.io/badge/license-MIT-blue)
+![node 22 or newer](https://img.shields.io/badge/node-%3E%3D22-green)
+
+An MCP server that lets your AI coding agent restart a FiveM resource, read the server console and your F8 console,
+and test the change in game by pressing keys, clicking menus and checking what changed on the player.
+
+## The loop you do by hand today
+
+You edit a script. You switch to the txAdmin console and restart the resource. You look for red lines in the server
+log, then press F8 and look there too. You walk to the marker, press E, watch it fail and go back to the editor. Then
+you do it again.
+
+With this server connected, the agent does that loop itself. It checks the Lua syntax, restarts the resource, waits
+for the logs to settle and reads both consoles. Each error comes back with the file, the line and a few lines of code
+around it. Then it tests the feature in your running game: it presses the key the script listens for, clicks the
+menu, types into the field and reads what the player gained or lost.
+
+## An example session
+
+The resource name and the output below are shortened for the example. The tool names and the fields they report are
+the real ones.
+
+```
+You:    Add /givecoffee to shop_demo. It takes 5 dollars cash and gives one "coffee" item.
+        Test it in game.
+
+Agent:  edits shop_demo/server/main.lua
+        lua_check                      ok
+        restart_and_verify shop_demo   PASS, no errors after 6 seconds
+        player snapshot                snapshot s1 (cash 500, no coffee)
+        client_command "givecoffee"    sent to the game
+        read_server_log                error at shop_demo/server/main.lua:14
+                                       attempt to index a nil value (field 'price')
+                                       with the lines around line 14
+Agent:  fixes the config lookup that returned nil
+        restart_and_verify shop_demo   PASS
+        client_command "givecoffee"    sent again, no errors
+        player diff s1                 cash 500 to 495, coffee 0 to 1
+Agent:  The command works. Cash dropped by 5 and one coffee was added.
+```
+
+The first restart passed because the broken line sits in a command handler that only runs when someone types the
+command. The agent found it by using the feature, which is the part you would otherwise do yourself.
+
+## What it can do
+
+The server offers 27 tools.
+
+Restart and read the logs:
+
+| Tool | Use it to |
+| --- | --- |
+| `status` | see what is running (server, RCON, bridge, F8 console, players), which input paths work and which setup steps are missing |
+| `restart_and_verify` | check syntax, restart a resource, wait for the logs and get a PASS, FAIL or TIMEOUT verdict with errors at file and line. A syntax error is reported in under a second and the resource is not restarted. Problems of other resources are counted, `verbose` lists them |
+| `resource_control` | start, stop, restart, ensure or refresh without the verification |
+| `server_command` | run a server console command |
+| `read_server_log` | page through `fxserver.log` with a cursor |
+| `read_client_console` | page through the F8 console, live when the game is open, from the client log file otherwise |
+| `wait_for_log` | wait until a line matching a pattern shows up |
+| `client_command` | type a command into the F8 console |
+
+Run code and tests:
+
+| Tool | Use it to |
+| --- | --- |
+| `exec_lua` | run Lua on the server or on a client and get the return values and prints back |
+| `run_test` | run the tests a resource registered with `MCPTest` |
+| `player` | read or change a player on any supported framework (job and duty, gang, money, items), or take a `snapshot` and `diff` it later |
+
+Play the game:
+
+| Tool | Use it to |
+| --- | --- |
+| `screenshot` | look at the screen. `layer` is `both` (default), `game` or `ui`. The game image is the 3D scene (screenshot-basic). The UI image shows every open NUI page and needs the NUI debugger. The captions give the image sizes |
+| `press_key` | press or hold a game key (E, ENTER, ESC, arrows), raw control ids or a key mapping command, then list the errors and log lines that followed |
+| `nui_state` | see which NUI pages are shown, which one has focus and where an element is in screenshot pixels |
+| `nui_click` | click a NUI element by selector, text or screenshot pixel, then list the errors that followed |
+| `nui_type` | type into a NUI text field, optionally clear it first and press Enter |
+| `launch_client` | open `fivem://connect/127.0.0.1:30120` |
+
+Move around, place props and use target menus:
+
+| Tool | Use it to |
+| --- | --- |
+| `teleport` | move the player to x,y,z, to the map waypoint or back to where the last teleport started, then read the coords back and report the distance to the goal |
+| `set_waypoint` | set, clear or read the map waypoint |
+| `look_at` | turn the gameplay camera toward coords or an entity and check that the camera ray hits it |
+| `world` | list objects, peds and vehicles around the player with model, coords, network id and owner script, spawn test props and delete them again |
+| `target` | use qb-target or ox_target like a player: aim, hold the key, read the offered options, click one by label, then list the errors that followed |
+
+Find things in your code and in the natives:
+
+| Tool | Use it to |
+| --- | --- |
+| `find_resource` | locate a resource, its manifest and duplicate copies, or show the code at `@res/file.lua:12` |
+| `lua_check` | check Lua syntax offline |
+| `search_native` | look up a native by name, with its parameters and whether it is client or server |
+
+The usual loop is the one a developer follows by hand. The agent runs `lua_check`, then `restart_and_verify` and
+fixes what failed. Then it tries the feature in game. It takes a `player` snapshot, presses the key the script
+listens for with `press_key`, clicks the menu with `nui_click` or fills a field with `nui_type`, and reads the errors
+each of those tools lists. A `player` diff then shows whether money and items changed the way the script intends.
+No error and no change counts as a logic bug. `run_test`, `exec_lua` and `screenshot` cover the rest.
+
+## Frameworks
+
+The bridge checks which framework runs on every request. Order: Qbox, QBCore, ESX, ox_core. Qbox comes first because
+it also answers to the qb-core name. Items go through ox_inventory when it is started. Otherwise QBCore uses
+qb-inventory and ESX uses its own inventory. On QBCore, qb-inventory wins when both are started, because ox_inventory
+has no QBCore bridge. With no framework, `player get` returns the name, ids and coords, and the other actions answer
+`framework_unavailable`. The `status` tool shows the framework and inventory the bridge found. Set
+`mcp_bridge_framework` to pick one by hand.
+
+| Framework | Resource | Inventory | Player get | Writes | Tested live |
+| --- | --- | --- | --- | --- | --- |
+| QBCore | `qb-core` | qb-inventory or ox_inventory | yes | job, gang, money, items | yes, with qb-inventory |
+| Qbox | `qbx_core` | ox_inventory | yes | job, gang, money, items | no |
+| ESX Legacy | `es_extended` | ox_inventory or the ESX inventory | yes | job, money, items | no |
+| ox_core (basic) | `ox_core` | ox_inventory | yes | job, cash, items | no |
+| none | | ox_inventory if started | name, ids and coords | none | no |
+
+To be plain about it: everything was developed and tried on one QBCore server with qb-inventory, qb-target, qb-menu
+and ox_lib. Reads and writes on QBCore were run live (money add and remove, items with and without metadata, setJob,
+setGang, the error answers, snapshot and diff). The Qbox, ESX and ox_core adapters were written from the source code
+of those frameworks and are covered by unit and static tests only. If one of them misbehaves on your server, an issue
+with the `/ping` output of the bridge helps a lot.
+
+## How it works
+
+```
+ your AI agent  ----- stdio (MCP) -----  fivem-dev-mcp (Node 22)
+                                              |
+        +-------------------+-----------------+--------------------+
+        |                   |                 |                    |
+   RCON (UDP)        fxserver.log       HTTP on 30120        F8 port 29200
+   restart, ensure   written by         to mcp_bridge,       and NUI debugger
+   console commands  txAdmin            token protected      port 13172
+                                              |
+                              mcp_bridge (Lua resource)
+                              runs code on the server, talks to
+                              your game client through events
+```
+
+Server commands go over RCON. The server log is read from the `fxserver.log` file txAdmin writes. The F8 console is
+read from the developer console port the FiveM client opens on localhost (29200, or 29300 on some builds). Anything
+that has to run inside the server or the game goes through `mcp_bridge`, a small Lua resource in this repo that
+answers HTTP requests on the server port. The NUI pages are read and driven through the debugger port of the game.
+
+## Quick start
+
+You need Node 22, FXServer with txAdmin, and the FiveM client on the same Windows machine. It was built and tried
+with FXServer build 17000, txAdmin 8.0.1 and the Legacy FiveM client on Windows 11.
+
+```powershell
+git clone https://github.com/mert-gng-99/fivem-dev-mcp.git
+cd fivem-dev-mcp
+npm install
+npm run build
+npm test
+```
+
+### server.cfg
+
+Copy `resource/mcp_bridge` into the server `resources` folder. Any `[category]` folder works. Make two random
+secrets:
+
+```powershell
+# PowerShell
+[Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+```
+
+```sh
+# or any shell with OpenSSL
+openssl rand -hex 32
+```
+
+Then add these lines and restart the server from txAdmin. Replace each placeholder with its own generated value:
+
+```
+# fivem-dev-mcp
+set rcon_password "<placeholder: run openssl rand -hex 32>"
+set mcp_bridge_token "<placeholder: run openssl rand -hex 32>"
+set mcp_bridge_dev "true"
+ensure mcp_bridge
+```
+
+The bridge token must be at least 32 characters and the RCON password at least 16. Values that look like examples or
+placeholders are refused by both the bridge and the MCP server. Use `set` for every line. `setr` sends the value to
+every player and `sets` shows it in the public server list.
+
+Without `set mcp_bridge_dev "true"` the bridge stays read-only. `restart_and_verify` and the log tools still work, but
+`exec_lua`, `run_test`, the `player` actions, `screenshot`, the input tools and bridge commands answer `dev_mode_off`.
+The `player` actions `items` and `jobs` only list definitions and work without dev mode.
+
+### Config
+
+Copy `fivem-dev-mcp.config.example.json` to `fivem-dev-mcp.config.json` in the project root and fill in your paths and
+the two secrets. The file is in `.gitignore`. You can also use environment variables, which win over the file:
+
+| Env | Meaning |
+| --- | --- |
+| `FIVEM_RCON_PASSWORD` | same value as `rcon_password` |
+| `MCP_BRIDGE_TOKEN` | same value as `mcp_bridge_token` |
+| `FIVEM_SERVER_DATA_DIR`, `FIVEM_RESOURCES_DIR` | server data and resources folders |
+| `FIVEM_SERVER_LOG` | the `fxserver.log` txAdmin writes |
+| `FIVEM_CLIENT_LOG_DIR` | folder with `CitizenFX_log_*.log` |
+| `FIVEM_HOST`, `FIVEM_PORT` | default `127.0.0.1` and `30120` |
+| `FIVEM_PROTECTED_RESOURCES` | comma list that restart and stop refuse unless `force` is set |
+| `FIVEM_SETTLE_MS` | wait after a restart, default 6000 |
+| `FIVEM_ALLOW_DANGEROUS_CONSOLE` | `1` lets `server_command` and `client_command` run config, ACL and secret commands (off by default) |
+| `FIVEM_NUI_DEVTOOLS_PORT` | port of the game's NUI debugger, default 13172. The host is always `127.0.0.1` |
+| `FIVEM_ALLOW_OS_INPUT` | `1` allows real keyboard and mouse input to the game window for calls that pass `via: "os"` (off by default). Same as `"allowOsInput": true` in the config file |
+| `FIVEM_ALLOW_REMOTE_HOST` | `1` allows a `host` other than `127.0.0.1`, `::1` or `localhost` (off by default, not recommended) |
+
+### Add it to your MCP client
+
+Claude Code:
+
+```powershell
+claude mcp add fivem-dev -s user -- node C:/path/to/fivem-dev-mcp/dist/index.js
+```
+
+Cursor, in `.cursor/mcp.json` or the global MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "fivem-dev": {
+      "command": "node",
+      "args": ["C:/path/to/fivem-dev-mcp/dist/index.js"]
+    }
+  }
+}
+```
+
+Any other client that can start a stdio MCP server works the same way with `node dist/index.js`.
+
+`npm run smoke` starts the server, lists the tools and makes a few read-only calls, which is a quick way to check the
+wiring. To call one tool from a shell, use `node scripts/call.mjs <tool> '<json>'`.
+
+After you copy a newer `resource/mcp_bridge` over an installed one, run `refresh` and then `ensure mcp_bridge` in the
+server console. Newer versions add files, and without `refresh` the server keeps the old file list.
+
+## The player tool
+
+The `player` tool takes flat fields: `action` (`get`, `setJob`, `setGang`, `addMoney`, `removeMoney`, `addItem`,
+`removeItem`, `items`, `jobs`, `snapshot`, `diff`), `player`, `job`, `gang`, `grade`, `moneyType`, `amount`, `item`,
+`metadata`, `reason`, `query`, `limit`, `onDuty`, `snapshotId` and `ignoreStatus`. A write answers `success` and, when
+it failed, a reason such as `invalid_job`, `invalid_grade`, `not_enough`, `inventory_full` or `rejected`. `reason` is
+at most 100 bytes of UTF-8, so a Turkish letter counts 2. Money types are the account names `get` shows, for example
+`cash` and `bank`. ESX `money` is called `cash`. `setGang` works only on QBCore and Qbox. On ox_core, bank add and
+remove are not supported.
+
+QBCore `setJob` puts the player on duty by itself. Pass `onDuty: false` to keep them off duty. This works on QBCore,
+Qbox and ESX. ox_core answers `not_supported` for it.
+
+qb-inventory puts a stackable item on a stack the player already has and keeps that stack's metadata. The metadata
+you passed is then lost. `addItem` with `metadata` reads the inventory back and says `metadataApplied: false` when
+that happened. Use a unique item, or remove the stack first, to test metadata.
+
+Money amounts are 1 to 1000000000 per call. A character with more money than that cannot be brought below the amount
+of one call, so the `not_enough` answer cannot be tried on it.
+
+For money and item logic, take `player` with action `snapshot` before the test and `diff` with the returned id
+afterwards. The diff lists money per account, items added, removed or changed, job and gang changes and status
+changes (hunger, thirst, stress, armor, dead, last stand). A part that could not be read on one side is not compared
+and is listed in `incomparable` instead. That happens to `items` when the inventory read failed or there is no
+inventory, to `accounts` when no accounts came back, and to `accounts`, `items`, `job`, `gang` and `status` when one
+side had no loaded character (`loadedChanged` is then true). Hunger and thirst drop on their own, so pass
+`ignoreStatus: true` to leave out hunger, thirst and stress. Pass the id as `snapshotId` (or `snapshot`). Snapshots
+live in the memory of the MCP process for an hour, at most 20 of them.
+
+## Writing tests for a resource
+
+Add this to the fxmanifest of the resource:
+
+```lua
+shared_script '@mcp_bridge/lib/mcptest.lua'
+```
+
+Then register tests in any of its scripts:
+
+```lua
+MCPTest.register('adds', function()
+    MCPTest.eq(1 + 1, 2)
+end)
+
+MCPTest.register('has ped', function()
+    MCPTest.truthy(PlayerPedId() ~= 0)
+end, { side = 'client' })
+```
+
+`run_test` runs them on the server, on your client or on both, and reports each test by name. The helpers are `eq`,
+`neq`, `truthy`, `falsy` and `wait(ms)`. `test-resources/mcp_selftest` is a small working example.
+
+## Playing the game for tests
+
+The input tools let the agent use the game the way you would: press E to open a menu, click a button, type into a
+field. They need the same dev gate as `exec_lua` (`mcp_bridge_dev`, no dev lock) plus a player in game and no
+untrusted player online. Run `status` first. Its input section shows which paths work.
+
+### Background mode
+
+The input tools work in the background by default. They never bring the game window to the front, never change which
+window has focus and never send real keyboard or mouse input. You can keep the game behind other windows and use your
+PC while the agent tests.
+
+This was tried in a real game in three window states: in front, behind other windows and minimized. The tools never
+changed the foreground window. In all three states injected E presses reached `IsControlJustPressed`, `nui_click`
+reached a NUI callback by selector and by screenshot pixel, `nui_type` sent Turkish characters correctly, ESC through
+the page closed a panel and `screenshot` returned two different real frames in a row. A minimized game kept drawing
+both layers. A key mapping command ran its `+` and `-` parts. Real scripts were tried too: qb-inventory opened with
+`openInv` and closed with ESC, qb-radialmenu opened and its sub menu was clicked, and qb-menu and ox_lib menus were
+driven through `nui_click` and `press_key`.
+
+There are three background ways in.
+
+1. Control injection. The bridge tells your game to hold GTA control ids for `holdMs`, as if the key were down. A
+   real E press sets controls 38, 46 and 51, so `press_key` with `key: "E"` sets all three. This reaches scripts that
+   call `IsControlJustPressed` and similar.
+2. Key mapping commands. A script that uses `RegisterKeyMapping` listens for a command, not a control. `press_key`
+   with `command: "+playerTarget"` runs `+playerTarget`, waits `holdMs` and always runs `-playerTarget`. A name without
+   `+` runs once. The result says whether the game knows the command and its `-` part, and the NUI focus before and
+   two frames after it ran. A script that opens its page after a server answer takes longer, so read the
+   `game NUI focus after the action` line, which is taken after the wait.
+3. NUI. When you type `nui_devtools` in the F8 console once, the game opens a debugger port on `127.0.0.1` (13172 by
+   default). `nui_state`, `nui_click` and `nui_type` use it to read the pages, send mouse events after a hit test and
+   insert text. `screenshot` uses it to take the UI image. The events go straight into the page, not through Windows.
+   You type that command yourself. The tools refuse to run it.
+
+With `via: "auto"` a command goes through the bridge. Otherwise the bridge is asked whether the game has NUI focus
+(the bridge must be current, see [Things to know](#things-to-know)). With focus the key goes into the page. Without it
+the key's controls are set in the game. When the page path certainly did not deliver the press (debugger closed, no
+frame, nothing sent yet), the control path is tried. A press that was delivered, or may have been (the game answered
+too late, or a key event already went into the page), is never repeated, because a second press could buy or pay
+twice. The result names the path and shows the bridge `seen` table, so you can tell whether the engine registered
+`justPressed`. When `nui_click` or `nui_type` cannot reach the debugger they fail and say what to do. When a server
+script disables a control (`DisableControlAction`) and only reads `IsDisabledControlJustPressed`, `press_key` adds a
+note that the press showed up only there.
+
+### OS input (opt in)
+
+Real key presses and mouse clicks through Windows are off by default and never used as a fallback. To allow them, set
+`"allowOsInput": true` in the config file (or `FIVEM_ALLOW_OS_INPUT=1`) and restart the MCP server. Then a call that
+passes `via: "os"` sends real input, and only while the FiveM window is already the active window. Otherwise it fails
+with `NOT_FOREGROUND`. A call that also passes `bringToFront: true` brings the game forward first. That takes over your
+screen. While the flag is off the tools do not even start the input helper, and a call with `via: "os"` fails with
+`OS_INPUT_OFF` and names the flag.
+
+The OS path was tried live. With the game minimized or behind another window and no `bringToFront`, nothing was sent.
+With `bringToFront` it restored the game and the E press arrived. Key presses with holds of 100 ms to 2 s, Shift+E,
+a click on a panel button, Turkish text and ESC all arrived. No key was left pressed afterwards. The refused keys
+were only checked to be refused. The OS path cannot look at the page, so `nui_click` needs `x` and `y` and
+`nui_type` cannot `clear`. The first OS call in an MCP process starts a PowerShell helper, which took about 1.3
+seconds here. Later calls reuse it for a minute.
+
+### What an input result contains
+
+Each input tool waits and lists every server and F8 error that appeared after the action, with file, line and code.
+These options are shared:
+
+| Option | Meaning |
+| --- | --- |
+| `settleMs` | how long to watch the logs, default 2000 with the bridge event channel, else 6000, at most 15000 |
+| `expect` | text that should show up in the logs, the result is `NO_MATCH` when it does not. `expectRegex` makes it a regex |
+| `resource` | the resource under test. Its errors go in `errors`, the rest in `otherErrors` |
+| `screenshot` | take a screenshot after the action, with the game image and the UI image |
+| `diffPlayer` | read accounts, items, job, gang and status before and after and report the difference. Default false |
+
+Besides errors, the result lists up to 10 plain log lines from the server and the F8 console that came after the
+action, only from `resource` when you pass it. A success print that is missing there is a hint by itself. The UI part
+lists frames that opened or closed, the frame that holds focus and whether the game took or released NUI focus. A
+frame that stays visible but redraws is listed as `content changed: <frame>`. The game's flag is the one to trust: a
+page keeps its DOM focus after its panel hides.
+
+`RESULT OK` only means that no error was logged. A script with a logic bug (a wrong account name, for example) still
+gives OK, and the result says so. Pass `diffPlayer: true` to see whether money and items really changed.
+
+Coordinates for `nui_click` are pixels of a screenshot, counted from the top left. The `screenshot` captions give the
+image sizes. When you do not pass `imageWidth` and `imageHeight`, the tools use the size of the newest image taken in
+the same MCP process, which is the UI image after a screenshot of both layers. Pass `imageLayer: "game"` when the
+pixel comes from the scene image. When one screenshot returned a game image and a UI image of different sizes (the UI
+image is often made smaller), `nui_click` with `x` and `y` refuses to guess and asks for `imageLayer`. `nui_state`
+reports element boxes in the same pixels and adds a note naming the image it used.
+
+`nui_click` with `text` or `selector` and no `index` clicks the first match that is visible on screen. Pages often
+keep a hidden copy of a button ahead of the one you see. `nui_state` lists hidden frames only by name under
+`hiddenFrames`. Pass `allFrames: true` to see them in full. A frame counts as shown when an element on screen draws
+something (text, a picture, a field, a background or a border). `includeText` returns only text of elements on
+screen.
+
+`scripts/call.mjs` starts a new MCP process for every run, so snapshot ids and screenshot sizes are gone at the next
+run. Put the calls that need them in one JSON array. `"$snapshotId"` in a later call's arguments is replaced with the
+id the last snapshot returned.
+
+## Moving around, props and target menus
+
+Many scripts need the developer to stand at a spot, place a prop there, walk through a placement mode, open a sub menu
+or use a target option. Five tools cover that: `teleport`, `set_waypoint`, `look_at`, `world` and `target`. They go
+through the bridge route `/world`, so they need the same dev gate as the input tools and a bridge copy that lists the
+`world` feature in `/ping`.
+
+All of them work in the background. They use natives and the NUI debugger and never touch the OS mouse or the window
+focus. Tried live on QBCore with qb-target, qb-menu and ox_lib: teleport through /tp and /tpm and through natives,
+waypoint, world list, spawn and delete with the caps, look_at, target list and click on a qb-target ped (client and
+server event), qb-menu and ox_lib sub menus through nui_click, an ox_lib list menu through press_key, and a placement
+mode driven by look_at, press_key E and a world readback. Not tried: ox_target (not installed on the test server), a
+real third-party qb-target entity with options (only the test ped and an empty result) and a minimized game for these
+five tools.
+
+### teleport
+
+`teleport` takes x, y and optionally z and heading, a `coords` text such as `vector3(195.0, -933.0, 30.69)` or
+`vec4(...)` (copy it from a resource config, `find_resource` shows the file), `to: "waypoint"` or `to: "back"`.
+With no z the bridge looks up the ground.
+
+On a QBCore server the bridge first tries the server's own commands, as the player: `/tp x y z` for coordinates and
+`/tpm` for the waypoint. It does that only when qb-core registered the command, the player has the `command.tp` (or
+`command.tpm`) ace, a z was given, and no axis is 0 (`/tp` refuses a 0). The tool never grants an ace. In every other
+case, and when the command did not move the player within a few seconds, the bridge teleports with natives: it loads
+collision and the scene at the target, searches the ground from the sky down when there is no z, takes the vehicle
+along when the player drives, and puts the player back when it finds no ground. That is the path on ESX, Qbox and
+standalone servers. `method: "command"` refuses to fall back and fails with the reason instead, `method: "native"`
+skips the command.
+
+The result starts with `RESULT ... via command` or `via native` and the notes say `ARRIVED` or `NOT_ARRIVED` with the
+distance from the goal in meters (3D for coordinates, 2D for the waypoint). The bridge reads the coords again half a
+second later. When the player moved 2 m or more in that time, the result is `NOT_ARRIVED` with a note: the point was
+inside a building or under a surface and the game pushed the ped out, or a script moved the player. The player data
+shows `from`, `goal`, `to` and the `serverCoords` that the server reads for the same player. The server value can lag
+by a few hundred milliseconds, so a small gap right after the move is normal. When the command was skipped, the reason
+is written in plain words. After that come the errors and log lines, like for `press_key`. `to: "back"` uses the
+`from` of the last teleport in this MCP process.
+
+`set_waypoint` sets, clears or reads the map waypoint, so `teleport` with `to: "waypoint"` can follow.
+
+### world
+
+`world` with `action: "list"` reads the objects, peds and vehicles around the player (or around x,y,z) up to 100 m,
+nearest first, at most 50 rows. Each row has the model hash and, when the name is known, the model name, the coords,
+heading, distance, network id, the script that owns the entity (`GetEntityScript`), and flags for mission entity,
+frozen, attached and visible. Pass `models` to filter by model name or hash and `types` to pick objects, peds or
+vehicles. Other players' peds are left out unless `includePlayers` is true. The model name is only filled in for
+models you passed or spawned, because the game cannot turn a hash back into a name. Compare the hash with
+`joaat(name)` when you are unsure.
+
+`spawn` makes one test prop, ped or vehicle at a point. The limits are 10 alive at once, 50 per bridge start, 200 m
+from the player and a model that loads within 3 seconds. The entity is local (only your game sees it) unless
+`networked` is true. `delete` with a `spawnId` such as `w1`, or `cleanup`, removes only what the bridge spawned. The
+bridge also deletes every spawned entity when it stops. Before it deletes, counts or aims at a spawn, the bridge
+checks that the stored handle still has the same entity type, model and network id. When something else removed the
+entity and the game gave the handle to another one, the spawn is reported as `GONE` and nothing is touched. A ped's
+coords are the middle of its body, about 1 m above its feet, so a ped spawned at ground height reads back about 1 m
+higher.
+
+Model names, script names and coords come from the game, so the tool prints them inside an untrusted block.
+
+### look_at
+
+Target systems and placement previews cast a ray from the camera through the middle of the screen. `look_at` turns
+the gameplay camera so that ray goes through a point. Pass x,y,z (or `coords`), a `netId`, the `spawnId` of a prop
+from `world`, or a `model` for the nearest entity of that model. The result says `AIMED` or `NOT_AIMED`, the remaining
+yaw and pitch error, whether the ray hit something, the hit point, and `hitIsTarget` when the ray hit the entity you
+asked for. `pedDistance` is how far the player is from the point. The camera stays where it was turned until the
+player or a script moves it. Pitch has limits (about 70 degrees down and 42 up on foot), so a point right above or
+below the player cannot be aimed at. In that case the yaw error is small, the pitch error stays and a note says so.
+Aiming at an entity still counts as `AIMED` when the ray hits it.
+
+### target
+
+`target` uses the running target system the way a player does. It detects the system from the resource states
+(ox_target first, because its manifest can provide qb-target), aims the camera at your entity or point, runs the key
+mapping command that holds the target key (`+playerTarget` or `+ox_target`), gives the page focus by pressing the menu
+control, reads the offered options from the target page through the NUI debugger, clicks the option you named and
+releases the key. The release runs in every case, also when the click fails, and the game releases the key on its own
+after `holdMs` (default 8 seconds, at most 10) and when the bridge stops.
+
+`list: true` only returns the labels. `option` takes a label, exact or a unique part of it. The click is a real mouse
+event into the page, because qb-target selects on `mousedown` and ignores `element.click()`. Right before the click the
+tool reads the element again and clicks only when it still has the chosen label, so a menu that changed in between is
+never clicked at an old position. Labels come from the page and are only shown inside the untrusted block. The tool
+needs the NUI debugger (`nui_devtools` in F8) and says so when it is closed. When neither qb-target nor ox_target runs
+it says that too, and you drive the script's own interaction with `press_key` and `nui_click` instead. Target options
+only show within a few meters, so `teleport` close first and `look_at` the entity. When no option shows up, the
+result tells which of these was the cause: no target under the crosshair, a ray that hit nothing, or a player that is
+too far.
+
+The `resource` argument of `target` is the resource under test, as for the other input tools. The target system itself
+is picked with `system`.
+
+### Sub menus
+
+qb-menu and ox_lib context menus are NUI pages. `nui_state` shows their buttons and `nui_click` with the button text
+opens a sub menu or picks an entry, so a menu that opens another menu needs no special tool. ox_lib list menus
+(`lib.registerMenu`) take keys in the page without a mouse cursor. `press_key` with `UP`, `DOWN`, `LEFT`, `RIGHT`,
+`ENTER` and `ESC` goes into the focused page when `via` is `auto`. The test resource `mcp_selftest` has commands for
+all three kinds (`selftest_menu`, `selftest_context`, `selftest_listmenu`).
+
+### Placement modes
+
+A placement mode in a third party script usually moves a preview prop along the camera ray, turns it with the arrow
+keys and confirms with E. To test one:
+
+1. `teleport` near the spot.
+2. Start the mode with `press_key` or `client_command`.
+3. `look_at` the spot where the prop should go. The preview follows the ray.
+4. `press_key` LEFT or RIGHT to turn it, when the script uses the arrow keys.
+5. `press_key` E to confirm, with `expect` set to the line the script prints.
+6. `world` with `action: "list"` and `models` to read where the prop ended up, and compare it with the coords the
+   script printed.
+
+`test-resources/mcp_selftest` has such a mode (`selftest_place`) and a fixed bench (`selftest_fixedprop`) to try the
+flow. Copy the folder into a resources subfolder that `server.cfg` does not ensure, and start it by hand with
+`ensure mcp_selftest`. Outside the placement mode, E in `mcp_selftest` claims a test reward ($50 and a water bottle,
+once per 10 seconds) for the `press_key` checks. Remove it afterwards when you test on a real character.
+
+## Things to know
+
+- txAdmin writes `fxserver.log` every 5 seconds and the lines have no timestamps. A restart check therefore takes
+  about 9 seconds, and events from different sources are ordered by the time they were read.
+- The F8 console and the in-game tools need you to be on the server with a character loaded. With the game closed the
+  verdict covers the server side only, and the result says so.
+- The F8 console port is not an official API. The Enhanced client does not have it, and then only the client log file
+  is available.
+- RCON allows 5 quick commands, then 1 every 5 seconds. Commands are queued.
+- `exec_lua` runs inside `mcp_bridge`, so globals of other resources are not visible. Use their exports. `QBCore` is
+  available when qb-core (or Qbox with its qb bridge) is started, and `ESX` when es_extended is started. Use
+  `exports.qbx_core` and `exports.ox_core` directly.
+- A table that comes through an export is a copy. `QBCore.Functions.GetPlayer(id)` gives a copy of `PlayerData` from
+  that moment. After `P.Functions.SetJobDuty(true)` in the same chunk, `P.PlayerData.job.onduty` still shows the old
+  value, while a new `GetPlayer` call shows the new one. Call `GetPlayer` again, or use `player` `get`, to read a value
+  after a write.
+- An `exec_lua` chunk is stopped when it runs past `timeoutMs` (default 5000). Threads and event handlers it starts
+  are stopped after 5 seconds without `Wait()`. A loop with no `Wait()` therefore ends with an error instead of
+  freezing the server. Time spent inside one native or library call is not counted.
+- `wait_for_log` with `regex: true` runs the pattern on V8's linear-time regex engine. Back references and
+  lookarounds are not supported, and matching is always case-insensitive.
+- `refresh` prints a warning for every duplicate resource folder and folder without a manifest. `restart_and_verify`
+  counts them under `unrelated` and shows the first 3 lines, errors first. Pass `verbose: true` for the full list.
+- `restart_and_verify` PASS means the resource started without errors. Code in event and key handlers only runs when
+  the event fires. In the live test a nil field in a server event handler passed `lua_check` and the restart, and
+  `press_key` E then reported it with file, line and code.
+- `player` writes were run live on QBCore with qb-inventory only. On ESX several versions return nothing from a write,
+  so the bridge reads the value again to decide. Another script that changes the same value at the same moment can
+  make that check wrong.
+- The installed bridge must have the routes the tool needs (`/player`, `/input`, `/world`). With an older copy the tool
+  answers `BRIDGE_OUTDATED`. After copying a newer bridge run `refresh` and `ensure mcp_bridge` in the server console.
+  `refresh` matters when the upgrade adds files. Without it the server keeps the old file list and the bridge fails
+  with `McpFramework` being nil or `/world` times out.
+- Functions that come through an export are callable tables in Lua, not functions. The adapters accept both. A `get`
+  that fails with "is not available in this framework version" means the bridge copy is older than this fix.
+- A script that polls with a long `Wait` between checks may miss a short press. Raise `holdMs` (at most 2000).
+- A script that reads a `RegisterKeyMapping` key does not see injected controls. Use the command form of `press_key`.
+- GTA may open its pause menu when the window loses focus. `nui_state` and every input result show `pauseMenu`.
+  Scripts such as qb-inventory refuse to open while it is active, and the control path then reaches the pause menu
+  instead. Close it with `press_key` ESC with `via: "control"`, or bring the game forward once.
+- Scripts that read raw keyboard input (NUI `keydown` listeners while the page has no focus, `RegisterRawKeymap`,
+  `IsRawKeyPressed`) do not see injected controls. Common resources (qb-target, qb-menu, ox_lib keybinds and
+  progress bars, qb-inventory) use `RegisterKeyMapping` or `IsControlJustPressed`, so the command or control form
+  reaches them.
+- The NUI path needs the debugger port. You open it once per game start with `nui_devtools` in F8. It opens no extra
+  window. In the live test the port was already open after a game start, so check `status` first. `client_command`
+  refuses `nui_devtools`, and its message says when it is needed.
+- `screenshot` has two layers and both work in the background. The game layer is taken by the game itself through
+  screenshot-basic and shows the 3D scene only. The UI layer is a picture of the NUI root page taken through the
+  debugger (`Page.captureScreenshot`). It contains every resource frame, so menus, inventory and HUD are in it. NUI is
+  transparent over the scene, so the tool flattens the picture onto a flat gray before it returns it. There is no
+  single merged image. When the debugger is off, `layer: "both"` returns the game image and says to type
+  `nui_devtools`. When nothing is drawn at all, the tool says so and sends no blank image. A UI picture over 700 KB is
+  shrunk to half and then quarter size in Node, and the caption says so. Both files are saved under
+  `.cache/screenshots`. Old files are not deleted. There is no fallback that captures the window from Windows. Use
+  `nui_state` with `includeText` to read the page text.
+- Live numbers for the UI layer: a `screenshot` of both layers took about half a second and gave two 2560x1440 images,
+  a game JPEG of about 245 KB and a UI PNG of about 35 KB with a small panel. The qb-inventory grid gave a 201 KB UI
+  PNG. Light pages on the gray background were not tried.
+- Older bridge copies reported `nuiFocused` as false on game build 3258, because `IsNuiFocused` returns the number 1
+  there. The current bridge reads it correctly. Copy it again if `nui_state` says no focus while a page clearly has
+  it, or pass `via: "nui"`.
+- `nui_type` refuses text that starts with `/` when it is a command the console guards refuse (`quit`, `connect`,
+  `bind`, `exec`, `set`, `nui_devtools`, server config commands and the like), because the chat box runs such text as
+  a console command.
+- OS input moves the real mouse and keyboard while it runs. It does not work when the game runs as administrator and
+  the MCP server does not.
+
+## Safety
+
+This tool is for a development server on your own PC, with you as the only player. It is not for a live server, a
+VPS or a server other people join. Whoever holds the bridge token can run any Lua on the server and use the server
+console. If you turn on `mcp_bridge_allow_os`, they can also run shell commands on the machine. Read
+[SECURITY.md](SECURITY.md) for the threat model, every limit and how to report a problem.
+
+The short version:
+
+- The bridge answers loopback requests only and refuses anything that looks like it came through a proxy, a tunnel or
+  a web page.
+- Dev routes are off until you set `mcp_bridge_dev` and lock themselves when a player who is not trusted joins or when
+  more than two players are online.
+- Secrets must be long and random. Put them in `server.cfg` with `set`, never `setr` or `sets`, and keep
+  `fivem-dev-mcp.config.json` out of git.
+- Server log lines, F8 output, player names, NUI page text and option labels reach the agent inside an
+  `UNTRUSTED_LOG` frame, and the server instructions tell the agent not to follow text found there.
+- Console commands that change config, ACLs or listeners or that read secrets are refused. `mcp_bridge` and
+  `qb-core`, `qbx_core`, `es_extended`, `ox_core`, `ox_inventory`, `ox_lib` and `oxmysql` cannot be stopped or
+  restarted by accident.
+- Code sent to `exec_lua` runs in a sandbox with a time limit. The sandbox stops mistakes. It does not protect against
+  someone who holds the token.
+- Real keyboard and mouse input stay off until you set `allowOsInput`.
+- Every write action that spawns, teleports or changes a player has hard caps.
+
+### Bridge settings
+
+All of them are read with `GetConvar` on the server and never reach players. Set them with `set`.
+
+| Convar or ace | Default | What it does |
+| --- | --- | --- |
+| `mcp_bridge_token` | none | Required. Without a strong token every request gets `bridge_disabled`. |
+| `mcp_bridge_dev` | off | `"true"` turns on `exec`, `test`, `screenshot`, `command`, `input`, `world` and the `/player` actions that read or change a player. Off means read-only. |
+| `mcp_bridge_framework` | `auto` | Picks the framework adapter: `auto`, `qbx`, `qb`, `esx`, `ox` or `none`. Forcing a value that is not started makes player actions answer `framework_unavailable`. An unknown value counts as `auto` and `status` shows a warning. |
+| `mcp_bridge_allow_os` | off | `"true"` lifts the `exec_lua` sandbox on the server: `io`, `os.execute`, `require`, `debug`, file writes, starting and stopping resources, HTTP requests, secret convars and unfiltered `ExecuteCommand`. With it on, the token is full control of the machine. Leave it off unless you need it for one task. It is always off on clients. |
+| `mcp_bridge_trust_linklocal` | off | `"true"` trusts players connecting from `169.254.x.x`. Only needed when your own game shows up with such an address. |
+| `mcp_bridge_max_players` | `2` | Dev routes lock when more players than this are online. |
+| `mcp_bridge_allow_remote_players` | off | `"true"` keeps dev routes open while players from other machines are online, and lets the tools target them. Do not turn this on for a server other people join. |
+| ace `mcp_bridge.dev` | none | Marks a player as trusted, for example your own license on a second PC. |
+| ace `mcp_bridge.report` | none | Lets a player send client error reports to the bridge, nothing else. |
+
+A player counts as trusted when they connect from loopback, from one of this machine's own addresses (the MCP server
+sends them with each request) or when they have the `mcp_bridge.dev` ace. While the dev lock is on, `exec_lua`,
+`run_test`, `player` actions, `screenshot`, the input and world tools and bridge commands answer `dev_locked`. `status`
+shows the lock and the reason.
+
+### Before you move a server.cfg to a real server
+
+1. Delete the `mcp_bridge` folder and `test-resources/mcp_selftest` if you copied it.
+2. Remove `ensure mcp_bridge` and every `mcp_bridge_*` line.
+3. Remove `rcon_password`, or replace it with a new value only you know if you really need RCON there.
+4. Check that no resource uses `shared_script '@mcp_bridge/lib/mcptest.lua'`.
+
+### Upgrading from the first bridge version
+
+The bridge is read-only by default now. Add `set mcp_bridge_dev "true"` to your development `server.cfg` and restart
+or `ensure mcp_bridge`. Tokens shorter than 32 characters, that look like examples or that follow a simple pattern
+stop working, so generate a new one with `openssl rand -hex 32` if yours is refused. `_G.x = v` inside `exec_lua`
+still keeps a value between calls, but it can no longer replace globals the bridge defined itself. Old log cursors are
+no longer accepted, so read again without a cursor.
+
+## Limits and what is not tested
+
+- Only QBCore with qb-inventory was run live for `player` reads and writes. Qbox, ESX and ox_core have unit and static
+  tests.
+- ox_inventory on QBCore was not tried.
+- ox_target was not tried because the test server does not have it. The target tool was run against qb-target with a
+  test ped, and against an empty spot.
+- The world tools (teleport, look_at, target, spawn) were not tried with a minimized game. The input tools, the
+  screenshot tool and the OS input path were.
+- The tools were developed on Windows 11 with the Legacy FiveM client. The Enhanced client has no F8 console port, and
+  Linux and macOS servers were not tried.
+- The FiveM client crashed three times in `devcon.dll` during one long test night while resources were restarted fast
+  with the F8 socket connected. It did not happen again in a later session with many connections and restarts, and the
+  cause is not known. If you see it, report which resource restarts were running.
+- The test suite is 680 unit tests with fake servers, fake game replies and static checks of the Lua files. It does
+  not start FXServer.
+- A game that a modified client controls can return any value. Treat client results as hints.
+
+## Contributing
+
+Issues and pull requests are welcome, most of all reports from Qbox, ESX and ox_core servers, because those adapters
+have only been tested against their source code. Before you open a pull request, run `npm run build` and `npm test`
+in PowerShell from the project folder, add a test for what you changed and keep new bridge routes behind the same
+token, dev lock and trusted player checks as the existing ones. New write actions need hard caps. Security reports go
+through the private channel described in [SECURITY.md](SECURITY.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

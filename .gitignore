@@ -1,0 +1,10 @@
+node_modules/
+dist/
+fivem-dev-mcp.config.json
+.cache/
+*.log
+.env
+.env.*
+*.local.json
+coverage/
+test-results/

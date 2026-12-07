@@ -1,0 +1,22 @@
+{
+  "CFX": {
+    "0x1111111111111111": {
+      "name": "GET_HASH_KEY",
+      "params": [{ "name": "str", "type": "char*" }],
+      "results": "int",
+      "description": "Hashes a string the way the game does.",
+      "hash": "0x1111111111111111",
+      "ns": "CFX",
+      "apiset": "shared"
+    },
+    "0x2222222222222222": {
+      "name": "SERVER_ONLY_THING",
+      "params": [],
+      "results": "void",
+      "description": "Server side helper.",
+      "hash": "0x2222222222222222",
+      "ns": "CFX",
+      "apiset": "server"
+    }
+  }
+}

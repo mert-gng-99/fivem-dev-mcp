@@ -1,0 +1,42 @@
+{
+  "PLAYER": {
+    "0x43A66C31C68491C0": {
+      "name": "GET_PLAYER_PED",
+      "params": [{ "name": "playerId", "type": "Player", "description": "The player index." }],
+      "results": "Ped",
+      "description": "  Returns the ped handle of the given player.  ",
+      "hash": "0x43A66C31C68491C0",
+      "ns": "PLAYER"
+    },
+    "0x6E31E993BC3ECA60": {
+      "name": "GET_PLAYER_PED_SCRIPT_INDEX",
+      "params": [],
+      "results": "Ped",
+      "description": "Gets the ped of a player index.",
+      "hash": "0x6E31E993BC3ECA60",
+      "ns": "PLAYER",
+      "apiset": "server"
+    }
+  },
+  "ENTITY": {
+    "0x9E1E0BCD8FDF26B5": {
+      "name": "GET_ENTITY_COORDS",
+      "params": [
+        { "name": "entity", "type": "Entity", "description": "The entity." },
+        { "name": "alive", "type": "BOOL" }
+      ],
+      "results": "Vector3",
+      "description": "Returns the coordinates of an entity.",
+      "hash": "0x9E1E0BCD8FDF26B5",
+      "ns": "ENTITY"
+    },
+    "0xE8E3FCF72EAC0EF8": {
+      "name": "",
+      "params": [],
+      "results": "void",
+      "description": "",
+      "hash": "0xE8E3FCF72EAC0EF8",
+      "ns": "ENTITY"
+    }
+  }
+}

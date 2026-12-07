@@ -1,0 +1,35 @@
+{
+  "name": "fivem-dev-mcp",
+  "version": "0.1.0",
+  "description": "Personal MCP server for FiveM script development (QBCore, Qbox, ESX): restart, logs, F8, in-game tests.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "fivem-dev-mcp": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "resource"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "start": "node dist/index.js",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "luaparse": "^0.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/luaparse": "^0.2.13",
+    "@types/node": "^22.20.7",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

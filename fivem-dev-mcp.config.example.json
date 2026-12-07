@@ -1,0 +1,16 @@
+{
+  "serverDataDir": "C:\\FXServer\\txData\\YourServer.base",
+  "resourcesDir": "C:\\FXServer\\txData\\YourServer.base\\resources",
+  "fxserverLogPath": "C:\\FXServer\\txData\\default\\logs\\fxserver.log",
+  "clientLogDir": "C:\\Users\\YOU\\AppData\\Local\\FiveM\\FiveM.app\\logs",
+  "host": "127.0.0.1",
+  "port": 30120,
+  "rconPassword": "<placeholder: run openssl rand -hex 32, same value as rcon_password>",
+  "bridgeToken": "<placeholder: run openssl rand -hex 32, same value as mcp_bridge_token>",
+  "bridgeResourceName": "mcp_bridge",
+  "protectedResources": ["mcp_bridge", "qb-core", "qbx_core", "es_extended", "ox_core", "ox_inventory", "ox_lib", "oxmysql"],
+  "devconPorts": [29200, 29300],
+  "settleMs": 6000,
+  "nativesCacheDir": ".cache/natives",
+  "allowOsInput": false
+}
