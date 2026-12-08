@@ -1,7 +1,10 @@
 // EventHub: one stream over fxserver.log, the F8 console (devcon, else the client log file) and the bridge.
 import type { BridgeClient } from './bridge.js';
 import { isCanary } from './canary.js';
+import { isFlushMark } from './flushMark.js';
+import { createHash } from 'node:crypto';
 import { toLogEvent } from './bridge.js';
+import type { BridgeEventsResponse } from './types.js';
 import type { ClientLogTail } from './clientLog.js';
 import type { DevconClient } from './devcon.js';
 import { classifyLine } from './logParse.js';
@@ -40,6 +43,15 @@ export interface HubReadOptions extends ReadOptions {
   dedupServer?: boolean;
   /** Keep the bridge's canary lines. Only the canary check sets this: every other reader never sees them. */
   keepCanary?: boolean;
+  /** Keep the lines of flush marks (the server JS flush barrier of a restart). Every other reader never sees them. */
+  keepFlush?: boolean;
+  /**
+   * Also deliver the bridge's console lines of resources (channel script:<name>) when fxserver.log is readable, so a print
+   * shows at once instead of after the file flush. The value is the name of the bridge resource: its own lines (exec_lua,
+   * run_test and input echoes, tracebacks) never count. The later file copy of a delivered line is dropped, a real second
+   * identical print still counts (the cursor carries the pending counts).
+   */
+  ringConsole?: string;
 }
 
 export interface HubReadResult {
@@ -114,6 +126,14 @@ export function eventKey(e: LogEvent): string {
 
 const ALL_SOURCES: LogSource[] = ['server', 'bridge', 'client'];
 
+/** At most this many pending ring lines are kept in a cursor. */
+const MAX_RING_SEEN = 200;
+
+/** Short hash of a console line without its level, so the ring copy and the file copy of one print have the same key. */
+function ringKey(text: string): string {
+  return createHash('sha1').update(text.replace(/\s+/g, ' ').trim().toLowerCase()).digest('base64url').slice(0, 12);
+}
+
 export class EventHub {
   private readonly server: TwinMatcher;
   private readonly client: TwinMatcher;
@@ -170,10 +190,21 @@ export class EventHub {
     let bridgeDropped = 0;
     const groups: HubEvent[][] = [];
 
+    // The file read, the bridge fetch and the client read are independent I/O: they start together and are processed in
+    // the old order below (server, bridge, client), so twin matching behaves as before. The bridge is read once per call.
+    const wantServerRead = sources.includes('server') || sources.includes('bridge');
+    const serverP = wantServerRead ? this.deps.serverLog.readSince(cursor.server, sub).then((v) => ({ v }), (e: unknown) => ({ e })) : undefined;
+    const wantBridgeFetch = !!this.deps.bridge && (sources.includes('bridge') || (sources.includes('server') && (opts.bridgeConsole === 'include' || opts.ringConsole !== undefined)));
+    const bridgeP = wantBridgeFetch ? this.fetchBridge(cursor, per).then((v) => ({ v }), (e: unknown) => ({ e })) : undefined;
+    const clientP = sources.includes('client') ? this.readClient(cursor, sub, dedup).then((v) => ({ v }), (e: unknown) => ({ e })) : undefined;
+
     // --- server (fxserver.log)
     let serverReadable = false;
-    if (sources.includes('server') || sources.includes('bridge')) {
-      const r = await this.deps.serverLog.readSince(cursor.server, sub);
+    let serverEvs: HubEvent[] | undefined;
+    if (serverP) {
+      const sr = await serverP;
+      if ('e' in sr) throw sr.e;
+      const r = sr.v;
       serverReadable = !r.note?.startsWith('file not found');
       channels.server = serverReadable;
       if (sources.includes('server')) {
@@ -189,14 +220,19 @@ export class EventHub {
           })
           .map((e) => ({ ...e, via: 'fxserver.log' as const }));
         groups.push(evs);
+        serverEvs = evs;
       }
     }
 
     // --- bridge
     const wantConsole = opts.bridgeConsole === 'include' || (opts.bridgeConsole !== 'exclude' && !serverReadable);
-    if (this.deps.bridge && (sources.includes('bridge') || (sources.includes('server') && wantConsole))) {
+    const ring = opts.ringConsole !== undefined && sources.includes('server') && !wantConsole ? { name: opts.ringConsole, only: !sources.includes('bridge'), keys: [] as string[] } : undefined;
+    if (this.deps.bridge && (sources.includes('bridge') || (sources.includes('server') && (wantConsole || ring)))) {
       try {
-        const evs = await this.readBridge(cursor, per, opts, wantConsole, dedupServer && serverReadable);
+        // With bridgeConsole 'auto' the fetch started above only when it could be needed: start it now if it did not.
+        const fetched = bridgeP ? await bridgeP : await this.fetchBridge(cursor, per).then((v) => ({ v }), (e: unknown) => ({ e }));
+        if ('e' in fetched) throw fetched.e;
+        const evs = this.processBridge(cursor, per, opts, wantConsole, dedupServer && serverReadable, fetched.v, ring);
         channels.bridge = true;
         hasMore ||= evs.hasMore;
         skipped += evs.skipped;
@@ -208,8 +244,10 @@ export class EventHub {
     }
 
     // --- client (devcon preferred, client log file as fallback)
-    if (sources.includes('client')) {
-      const r = await this.readClient(cursor, sub, dedup);
+    if (clientP) {
+      const cr = await clientP;
+      if ('e' in cr) throw cr.e;
+      const r = cr.v;
       channels.client = r.channel;
       hasMore ||= r.hasMore;
       skipped += r.skipped;
@@ -217,17 +255,38 @@ export class EventHub {
       groups.push(r.events);
     }
 
-    const all = opts.keepCanary ? groups.flat() : groups.flat().filter((e) => !isCanary(e));
+    if (ring) this.settleRing(cursor, ring.keys, serverEvs);
+
+    const all = groups.flat().filter((e) => (opts.keepCanary || !isCanary(e)) && (opts.keepFlush || !isFlushMark(e)));
     return { events: all, next: encodeCursor(cursor), cursor, hasMore, skipped, ...(bridgeDropped > 0 ? { bridgeDropped } : {}), notes, channels };
   }
 
-  private async readBridge(
-    cursor: Cursor,
-    limit: number,
-    opts: ReadOptions,
-    includeConsole: boolean,
-    dedupAgainstServer: boolean,
-  ): Promise<{ events: HubEvent[]; hasMore: boolean; skipped: number }> {
+  /**
+   * Ring lines count once: each delivered ring line adds one pending copy to the cursor, and a copy of the same text in
+   * fxserver.log (this read or a later one) uses one up instead of being delivered again.
+   */
+  private settleRing(cursor: Cursor, keys: string[], serverEvs: HubEvent[] | undefined): void {
+    const seen: Record<string, number> = { ...(cursor.ringSeen ?? {}) };
+    for (const k of keys) seen[k] = (seen[k] ?? 0) + 1;
+    if (serverEvs) {
+      for (let i = serverEvs.length - 1; i >= 0; i--) {
+        const k = ringKey(serverEvs[i]!.text);
+        if ((seen[k] ?? 0) > 0) {
+          seen[k]!--;
+          serverEvs.splice(i, 1);
+        }
+      }
+    }
+    let left = Object.keys(seen);
+    for (const k of left) if (seen[k] === 0) delete seen[k];
+    left = Object.keys(seen);
+    for (let i = 0; i < left.length - MAX_RING_SEEN; i++) delete seen[left[i]!];
+    if (Object.keys(seen).length > 0) cursor.ringSeen = seen;
+    else delete cursor.ringSeen;
+  }
+
+  /** The network part of a bridge read: the events from the cursor, with the restart detection of the bridge counter. */
+  private async fetchBridge(cursor: Cursor, limit: number): Promise<{ since: number | undefined; res: BridgeEventsResponse }> {
     const bridge = this.deps.bridge!;
     let since = cursor.bridge;
     let res = await bridge.events(since, limit);
@@ -239,6 +298,19 @@ export class EventHub {
         res = await bridge.events(1, limit);
       }
     }
+    return { since, res };
+  }
+
+  private processBridge(
+    cursor: Cursor,
+    limit: number,
+    opts: ReadOptions,
+    includeConsole: boolean,
+    dedupAgainstServer: boolean,
+    fetched: { since: number | undefined; res: BridgeEventsResponse },
+    ring?: { name: string; only: boolean; keys: string[] },
+  ): { events: HubEvent[]; hasMore: boolean; skipped: number } {
+    const { since, res } = fetched;
     cursor.bridge = res.next;
     // Bridge timestamps have 1 s resolution (os.time()).
     const after = since === undefined && cursor.bridgeAfter !== undefined ? Math.floor(cursor.bridgeAfter / 1000) * 1000 : undefined;
@@ -246,7 +318,13 @@ export class EventHub {
     const out: HubEvent[] = [];
     for (const raw of res.events) {
       if (after !== undefined && raw.ts < after) continue;
-      if (raw.kind === 'console' && !includeConsole) continue;
+      let ringLine = false;
+      if (raw.kind === 'console' && !includeConsole) {
+        // Only prints of resources other than the bridge itself, never its exec_lua or test echoes.
+        const owner = (raw.resource ?? raw.channel?.slice(7) ?? '').toLowerCase();
+        if (!ring || !raw.channel?.startsWith('script:') || owner === ring.name.toLowerCase()) continue;
+        ringLine = true;
+      } else if (ring?.only && raw.kind !== 'console') continue;
       const ev = toLogEvent(raw);
       const cls = classifyLine(ev.channel, ev.text);
       if (cls.file !== undefined) ev.file = cls.file;
@@ -258,6 +336,7 @@ export class EventHub {
         const k = eventKey(ev);
         if (k.startsWith('life:') && this.server.seen(1, k)) continue;
       }
+      if (ringLine) ring!.keys.push(ringKey(ev.text));
       out.push({ ...ev, via: 'bridge' });
     }
     return { events: out, hasMore: since !== undefined && since > 0 && res.events.length >= limit, skipped: res.dropped };

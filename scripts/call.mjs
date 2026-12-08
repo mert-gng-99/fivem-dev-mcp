@@ -45,6 +45,10 @@ try {
     console.log(`\n=== ${name} ${JSON.stringify(args)} isError=${r.result?.isError ?? false} (${Date.now() - t0}ms)\n${text}`);
   }
 } finally {
+  // End stdin and let the server exit by itself once its stdout is drained. The hard cap kills it after 5 s.
+  const closed = new Promise((res) => child.once('close', res));
+  const cap = setTimeout(() => child.kill(), 5000);
   child.stdin.end();
-  setTimeout(() => child.kill(), 500);
+  await closed;
+  clearTimeout(cap);
 }

@@ -155,3 +155,36 @@ describe('EventHub', () => {
     await expect(hub.read('not-a-cursor!!')).rejects.toThrow(/Invalid cursor/);
   });
 });
+
+describe('EventHub reads the sources together', () => {
+  it('starts the file, bridge and client reads together, keeps the order of the result and asks the bridge once per read', async () => {
+    const mark = await hub.markToken();
+    let bridgeCalls = 0;
+    const order: string[] = [];
+    const real = bridge.eventsCall.bind(bridge);
+    bridge.eventsCall = async (s, l) => {
+      bridgeCalls++;
+      order.push('bridge-start');
+      await new Promise((r) => setTimeout(r, 40));
+      order.push('bridge-end');
+      return real(s, l);
+    };
+    const serverRead = (hub as unknown as { deps: { serverLog: ServerLogTail } }).deps.serverLog;
+    const realRead = serverRead.readSince.bind(serverRead);
+    serverRead.readSince = async (c, o) => {
+      order.push('file-start');
+      await new Promise((r) => setTimeout(r, 40));
+      order.push('file-end');
+      return realRead(c, o);
+    };
+    appendFileSync(serverLog, '[           resources] Started resource b\n');
+    bridge.push('test', 'test y PASS');
+    devcon.push('client says hi');
+    const r = await hub.read(mark, { bridgeConsole: 'include' });
+    expect(r.events.map((e) => e.via)).toEqual(['fxserver.log', 'bridge', 'devcon']);
+    expect(bridgeCalls).toBe(1);
+    // Both slow reads were in flight at the same time.
+    expect(order.indexOf('bridge-start')).toBeLessThan(order.indexOf('file-end'));
+    expect(order.indexOf('file-start')).toBeLessThan(order.indexOf('bridge-end'));
+  });
+});

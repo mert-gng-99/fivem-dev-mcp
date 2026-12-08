@@ -18,6 +18,13 @@ function listProof(proof: Evidence[]): string {
   return game.join(', ');
 }
 
+/** Where a failure happened. Index 0 is the restart that ran before the scenario (restart_and_verify with then). */
+function where(f: { kind: string; index: number }): string {
+  if (f.kind === 'drain') return 'the final drain';
+  if (f.index === 0) return 'the restart before the scenario';
+  return `step ${f.index} (${f.kind})`;
+}
+
 /** What the verdict means in one or two sentences, so the status word is never read alone. */
 function explain(r: ScenarioReport): string {
   switch (r.status) {
@@ -28,23 +35,24 @@ function explain(r: ScenarioReport): string {
     case 'SERVER_ONLY':
       return 'Server side only: the resource started and its server tests passed, but no step checked anything in the game.';
     case 'FAIL':
-      return r.failure ? `Failed at ${r.failure.kind === 'drain' ? 'the final drain' : `step ${r.failure.index} (${r.failure.kind})`}.` : 'A step failed.';
+      return r.failure ? `Failed at ${where(r.failure)}.` : 'A step failed.';
     case 'TIMEOUT':
-      return r.failure ? `Timed out at step ${r.failure.index} (${r.failure.kind}).` : 'A step timed out.';
+      return r.failure ? `Timed out at ${where(r.failure)}.` : 'A step timed out.';
     case 'ABORTED':
       return r.failure
-        ? `Stopped at step ${r.failure.index} (${r.failure.kind}) because it could not run. That says nothing about the script: fix the cause named below, then run it again.`
+        ? `Stopped at ${where(r.failure)} because it could not run. That says nothing about the script: fix the cause named below, then run it again.`
         : 'The run was stopped before every step ran.';
   }
 }
 
 function drainLine(r: ScenarioReport): string {
+  const plain = r.status === 'PASS' && r.drain.errors === 0 && r.drain.warnings === 0;
   const d = r.drain;
   if (d.skipped !== undefined && d.watchedMs === 0) return `Final drain: not run (${d.skipped}).`;
   const res = r.resource !== undefined ? ` of ${r.resource}` : '';
   return (
-    `Final drain: watched the logs ${d.watchedMs} ms after the last step${d.reason !== undefined ? ` (${d.reason})` : ''}: ${d.errors} error(s)${res}, ${d.warnings} warning(s). ` +
-    'fxserver.log lags about 5 s, so a file-only line can still arrive later: it is listed at the top of the next verifying tool result.'
+    `Final drain: watched the logs ${d.watchedMs} ms after the last step${d.reason !== undefined ? ` (${d.reason})` : ''}: ${d.errors} error(s)${res}, ${d.warnings} warning(s).` +
+    (plain ? '' : ' fxserver.log lags about 5 s, so a file-only line can still arrive later: it is listed at the top of the next verifying tool result.')
   );
 }
 
@@ -70,18 +78,20 @@ export function renderReport(r: ScenarioReport): { text: string; images: { data:
     `SCENARIO ${r.status} ${who}${r.name !== undefined || r.resource === undefined ? '' : ` (${r.resource})`}: ${passed} of ${r.steps.length} steps passed in ${secs(r.totalMs)}`,
     `sha256 ${r.sha256} (${r.source === 'saved' ? 'saved file' : 'inline, hash of the canonical JSON'})`,
     explain(r),
-    r.gameTouched ? 'Covered: game side (at least one step read or drove the game) and the logs.' : 'Covered: server side and the logs only, no step used the game.',
+    // A PASS always has a positive check of game data, so the line only says something for the other verdicts.
+    ...(r.status === 'PASS' && r.gameTouched ? [] : [r.gameTouched ? 'Covered: game side (at least one step read or drove the game) and the logs.' : 'Covered: server side and the logs only, no step used the game.']),
     drainLine(r),
     ...watchedLines(r),
   ];
-  if (r.failedSteps > 1) lines.push(`${r.failedSteps} steps failed (continueOnFail was on). Detail below is the first one.`);
+  // More than one can fail without continueOnFail too: a restart window that ran alongside a step that failed.
+  if (r.failedSteps > 1) lines.push(`${r.failedSteps} steps failed. Detail below is the one that names the cause first.`);
   // Notes are written by the engine with fixed texts, sanitized anyway so nothing in them can fake a block or a footer.
   for (const n of r.notes) lines.push(`note: ${sanitizeUntrusted(n.replace(/\s+/g, ' '), 600)}`);
   lines.push(untrustedBlock('scenario steps', r.steps.map(stepLine).join('\n'), 400));
   const images: { data: string; mimeType: 'image/jpeg' | 'image/png' }[] = [];
   if (r.failure) {
     const f = r.failure;
-    lines.push(`FAILED ${f.kind === 'drain' ? 'final drain' : `step ${f.index} (${f.kind})`}: ${f.status}`);
+    lines.push(`FAILED ${f.kind === 'drain' ? 'final drain' : where(f)}: ${f.status}`);
     lines.push(f.framed ? f.detail : untrustedBlock('failing step', f.detail, 2200));
     if (f.screenshotNote) lines.push(f.screenshotNote);
     images.push(...f.images);

@@ -174,3 +174,45 @@ describe('resolveLocation', () => {
     await expect(idx().resolveLocation('@ghost/a.lua')).rejects.toMatchObject({ code: 'RESOURCE_NOT_FOUND' });
   });
 });
+
+describe('ResourceIndex.refreshManifest', () => {
+  it('re-reads an edited manifest, keeps the cached one when nothing changed', async () => {
+    await w('[cat]/rm_ref/fxmanifest.lua', fx());
+    const idx = new ResourceIndex({ resourcesDir: root });
+    const info = (await idx.find('rm_ref')).primary!;
+    expect(info.manifest.serverScripts).toEqual([]);
+    const same = await idx.refreshManifest(info);
+    expect(same).toBe(info.manifest);
+    await w('[cat]/rm_ref/fxmanifest.lua', fx(`server_script 'x.js'\nclient_script 'c.lua'`));
+    const fresh = await idx.refreshManifest(info);
+    expect(fresh.serverScripts).toEqual(['x.js']);
+    expect(fresh.clientScripts).toEqual(['c.lua']);
+    expect((await idx.find('rm_ref')).primary!.manifest.serverScripts).toEqual(['x.js']);
+    // A manifest that vanished never looks like a plain server-only resource.
+    await fs.rm(path.join(root, '[cat]/rm_ref/fxmanifest.lua'));
+    const gone = await idx.refreshManifest(info);
+    expect(gone.parseError).toBeDefined();
+    await w('[cat]/rm_ref/fxmanifest.lua', fx());
+  });
+});
+
+describe('warm index at MCP start (S7)', () => {
+  it('a resource added after the warm scan is found, and a manifest edited after it is re-read', async () => {
+    const { currentManifest } = await import('../src/resources.js');
+    const idx = new ResourceIndex({ resourcesDir: root, rescanMinMs: 0 });
+    await idx.list();
+    await w('[cat]/warmnew/fxmanifest.lua', fx(`server_script 's.lua'`));
+    const f = await idx.find('warmnew');
+    expect(f.primary?.name).toBe('warmnew');
+    // A server JS file added later in the session is seen by the next restart.
+    await new Promise((r) => setTimeout(r, 20));
+    await w('[cat]/warmnew/fxmanifest.lua', fx(`server_script 's.lua'\nserver_script 'later.js'`));
+    const m = await currentManifest(idx, f.primary!);
+    expect(JSON.stringify(m)).toMatch(/later\.js/);
+  });
+
+  it('index.ts starts the warm scan in the background after the server connects', async () => {
+    const src = await fs.readFile(path.join(import.meta.dirname, '..', 'src', 'index.ts'), 'utf8');
+    expect(src).toMatch(/ctx\.resources\.list\(\)/);
+  });
+});

@@ -393,6 +393,8 @@ export async function teleportAction(ctx: AppContext, a: TeleportArgs): Promise<
     },
     playerData: tp,
     notes,
+    // The bridge writes a world line into its ring before it asks the game.
+    auditExpected: true,
   };
   return report;
 }
@@ -439,7 +441,8 @@ interface Visible {
 
 async function readOptions(ctx: AppContext, ui: TargetUi, player: number | undefined): Promise<{ options: Visible[]; note?: string }> {
   try {
-    const r = await nuiState(ctx, { frame: ui.frame, selector: ui.optionSelector, limit: 20, ...(player !== undefined ? { player } : {}) });
+    // The NUI focus flag is not needed to read the options: no bridge probe here.
+    const r = await nuiState(ctx, { frame: ui.frame, selector: ui.optionSelector, limit: 20, skipProbe: true, ...(player !== undefined ? { player } : {}) });
     const frames = Array.isArray(r.data['frames']) ? (r.data['frames'] as Record<string, unknown>[]) : [];
     const matches = frames.flatMap((f) => (Array.isArray(f['matches']) ? (f['matches'] as Record<string, unknown>[]) : []));
     const options: Visible[] = [];
@@ -504,9 +507,11 @@ export async function runTarget(ctx: AppContext, a: TargetArgs, mode: 'list' | '
       }
     }
     const target = asRecord(open.data['target']);
-    if (target['focused'] === false && a.focus !== false) notes.push('the page did not get NUI focus: the click goes through the NUI debugger, which does not need it');
+    if (target['focused'] === false && a.focus !== false && target['success'] !== false) notes.push('the page did not get NUI focus: the click goes through the NUI debugger, which does not need it');
     let read = await readOptions(ctx, ui, a.player);
-    for (let i = 0; i < 3 && read.options.length === 0; i++) {
+    // qb-target says there is no target under the crosshair after waiting waitMs: one more read is enough to confirm it.
+    const retries = ui.resource === 'qb-target' && target['success'] === false ? 1 : 3;
+    for (let i = 0; i < retries && read.options.length === 0; i++) {
       await sleep(200);
       read = await readOptions(ctx, ui, a.player);
     }

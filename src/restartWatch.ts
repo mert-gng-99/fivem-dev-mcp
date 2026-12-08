@@ -2,6 +2,7 @@
 // restartAndVerify feeds it the events of every read and asks it after each read whether to stop.
 import type { HubEvent } from './events.js';
 import { eventKey } from './events.js';
+import { acceptedFlushCopy, FLUSH_MAX_MARKS, parseFlushMark } from './flushMark.js';
 import { isStderr, stitchContinuations } from './logParse.js';
 import { describeCounts, QuietRule } from './quietRule.js';
 import type { QuietCounts } from './quietRule.js';
@@ -28,7 +29,7 @@ export const HUNG_START_MS = 10_000;
 /** How often the bridge is asked about a possibly hung start. */
 const HUNG_RECHECK_MS = 2000;
 
-export type StopReason = 'quiet' | 'cap' | 'timeout' | 'early-fail' | 'flood' | 'no-channel' | 'hung-start';
+export type StopReason = 'quiet' | 'cap' | 'timeout' | 'early-fail' | 'flood' | 'no-channel' | 'hung-start' | 'barrier';
 
 export interface WatchConfig {
   resource: string;
@@ -37,6 +38,11 @@ export interface WatchConfig {
   settleMs: number;
   /** Fast mode was allowed by the session self-check. It only becomes active with a live bridge and a trusted start. */
   fast: boolean;
+  /**
+   * The fast window is tentative: the proof of the bridge channel (the canary) is not confirmed yet. At the point where
+   * the fast rule would stop, the caller must confirm it (confirmFast) or give up on it (downgrade) before the watch stops.
+   */
+  tentative?: boolean;
   fastQuietMs?: number;
   graceMs?: number;
   hungStartMs?: number;
@@ -48,6 +54,12 @@ export interface WatchConfig {
    * unhandled rejections only to STDERR, which reaches fxserver.log up to 5 s late and never the bridge.
    */
   minWatchMs?: number;
+  /**
+   * The server JS flush barrier is on (needs minWatchMs, which stays the fixed rule it falls back to). When the quiet period
+   * is over before minWatchMs, the caller sends a mark (see flushMark.ts) and the watch may stop as soon as both copies of
+   * it are in fxserver.log, provided nothing extended the window after the mark was sent.
+   */
+  barrier?: boolean;
   /** Same test the verdict uses (concerns()). Injected to keep this module free of imports from restart.ts. */
   isMine: (e: HubEvent) => boolean;
   /**
@@ -109,8 +121,12 @@ export interface WatchInput {
 
 export interface WatchStep {
   stop?: StopReason;
+  /** The quiet period is over but the barrier is not: send a mark (markSent first, then the bridge call, markFailed when it fails). */
+  sendMark?: boolean;
   /** The caller should ask the bridge for the resource state and answer with resolveHung(). */
   checkHung?: boolean;
+  /** The fast rule would stop now but its proof is tentative: confirm it with confirmFast() or downgrade(), then check again. */
+  checkProof?: boolean;
 }
 
 function esc(s: string): string {
@@ -143,6 +159,12 @@ export class RestartWatch {
   lastNewAt: number;
   /** Last line that extends the fast window (a bridge line the rule counts, or a file warning or error the bridge lacked). */
   lastRelevantAt: number;
+  /**
+   * Last line that is new activity for the barrier: a live line (bridge or RCON) that extends the window, or a warning or
+   * error of fxserver.log the bridge lacked that comes after the STDERR copy of the current mark. File lines before that copy
+   * were written before the mark, so they do not make it stale.
+   */
+  lastStaleAt = 0;
   /** Last line that extends the full window (any channel, only lines the quiet rule counts). */
   lastExtendAt: number;
   private readonly rule: QuietRule;
@@ -162,8 +184,32 @@ export class RestartWatch {
   private readonly fastQuietMs: number;
   private readonly graceMs: number;
   private readonly hungMs: number;
+  /** Fast mode is allowed. Turned off by downgrade(). */
+  private fastOn: boolean;
+  private tentative: boolean;
+  /** Set by downgrade(): the tentative fast window gave way to the full one. */
+  downgraded = false;
+  /** The flush barrier is in use. Turned off by markFailed(). */
+  private barrierOn: boolean;
+  /** Why the barrier was given up (the mark could not be sent), for the result. */
+  barrierFailure: string | undefined;
+  /** Marks sent so far. */
+  marksSent = 0;
+  /** Marks thrown away because a line extended the window after they were sent. */
+  marksStale = 0;
+  private markNonce: string | undefined;
+  private markSentAt = 0;
+  private markStderrAt: number | undefined;
+  private markStdoutAt: number | undefined;
+  /** When the barrier confirmed (both copies of a live mark in the file, nothing extended the window since). */
+  barrierConfirmedAt: number | undefined;
+  /** When the confirmed mark was sent and when its copies were seen. */
+  barrierMarkAt: number | undefined;
 
   constructor(private readonly cfg: WatchConfig) {
+    this.fastOn = cfg.fast;
+    this.barrierOn = cfg.barrier === true && cfg.minWatchMs !== undefined;
+    this.tentative = cfg.fast && cfg.tentative === true;
     const r = esc(cfg.resource);
     this.startingRe = new RegExp(`^Starting resource ${r}(?![\\w-])`, 'i');
     this.startedRe = new RegExp(`^Started resource ${r}(?![\\w-])`, 'i');
@@ -217,7 +263,102 @@ export class RestartWatch {
 
   /** Fast mode is active only with a trusted start (bridge or RCON output), a bridge that answers right now and no ring overflow. */
   fastActive(bridgeLive: boolean): boolean {
-    return this.cfg.fast && bridgeLive && !this.overflowed && this.startedAt !== undefined;
+    return this.fastOn && bridgeLive && !this.overflowed && this.startedAt !== undefined;
+  }
+
+  /** The proof of a tentative fast window arrived: the fast rule may stop the watch from now on. */
+  confirmFast(): void {
+    this.tentative = false;
+  }
+
+  /**
+   * The proof of a tentative fast window did not arrive: the full window applies from now on. The full quiet period is
+   * measured from the last extending line, which is tracked in fast mode too, so nothing is cut short or restarted.
+   */
+  downgrade(): void {
+    this.fastOn = false;
+    this.tentative = false;
+    this.downgraded = true;
+  }
+
+  /** The fast window is still waiting for its proof. */
+  get isTentative(): boolean {
+    return this.tentative;
+  }
+
+  /** The barrier is in use (on and not given up). */
+  get barrierActive(): boolean {
+    return this.barrierOn;
+  }
+
+  /** When the copies of the current mark were seen in fxserver.log (undefined: not yet). */
+  get markCopiesAt(): { sentAt: number; stderr: number | undefined; stdout: number | undefined } {
+    return { sentAt: this.markSentAt, stderr: this.markStderrAt, stdout: this.markStdoutAt };
+  }
+
+  /** A mark is out and no line extended the window since: its copies may end the window. */
+  get markOutstanding(): boolean {
+    return this.barrierOn && this.markNonce !== undefined;
+  }
+
+  /** The barrier mark was sent. Call before the bridge call: lines that extend the window from then on make the mark stale. */
+  markSent(nonce: string, now: number): void {
+    this.markNonce = nonce;
+    this.markSentAt = now;
+    this.markStderrAt = undefined;
+    this.markStdoutAt = undefined;
+    this.marksSent++;
+  }
+
+  /** The mark could not be sent or has no stderr copy: the fixed rule (minWatchMs) applies from now on. */
+  markFailed(reason: string): void {
+    this.barrierOn = false;
+    this.barrierFailure = reason;
+    this.markNonce = undefined;
+  }
+
+  /**
+   * Feeds the events of one read in their order and takes the lines of flush marks out. Every whole mark line is hidden. A
+   * copy of the current mark that comes from the right place (the STDERR copy on the STDERR stream, the stdout copy from the
+   * bridge resource, both as whole lines of fxserver.log) is noted. File lines that follow the STDERR copy in the same read
+   * come after the mark. Returns the events that are not mark lines.
+   */
+  feedRead<T extends HubEvent>(events: T[], bridgeName: string, now: number): T[] {
+    const rest: T[] = [];
+    let batch: T[] = [];
+    const flush = (): void => {
+      if (batch.length > 0) this.feed(batch, now);
+      batch = [];
+    };
+    for (const e of events) {
+      if (!parseFlushMark(e)) {
+        batch.push(e);
+        rest.push(e);
+        continue;
+      }
+      flush();
+      const c = acceptedFlushCopy(e, bridgeName);
+      if (c && c.nonce === this.markNonce) {
+        if (c.stream === 'stderr') this.markStderrAt ??= now;
+        else this.markStdoutAt ??= now;
+      }
+    }
+    flush();
+    return rest;
+  }
+
+  /** A line that extends the window came after the mark was sent: lines before the mark may still be unflushed, the mark counts no more. */
+  private dropStaleMark(): void {
+    if (this.markNonce !== undefined && this.lastStaleAt >= this.markSentAt && this.lastStaleAt > 0) {
+      this.markNonce = undefined;
+      this.markStderrAt = undefined;
+      this.markStdoutAt = undefined;
+      this.marksStale++;
+    }
+  }
+
+  private markConfirmed(): boolean {
+    return this.markNonce !== undefined && this.markStderrAt !== undefined && this.markStdoutAt !== undefined;
   }
 
   /** The quiet period and the cap that apply right now. */
@@ -248,6 +389,7 @@ export class RestartWatch {
       const fileGap = via === 'fxserver.log' && (e.level === 'error' || e.level === 'warn') && !this.liveKeys.has(gapKey(e));
       if (fileGap) this.lastExtendAt = now;
       if ((via !== 'fxserver.log' && extends_) || fileGap) this.lastRelevantAt = now;
+      if ((via !== 'fxserver.log' && extends_) || (fileGap && this.markStderrAt !== undefined)) this.lastStaleAt = now;
 
       if (trusted) {
         if (this.startingRe.test(e.text) && !this.trustedStarting) {
@@ -318,15 +460,57 @@ export class RestartWatch {
       const last = p.mode === 'fast' ? this.lastRelevantAt : this.lastExtendAt;
       const clientPending = this.cfg.expectClient === true && this.clientStartedAt === undefined && now - from < (this.cfg.clientWaitMs ?? CLIENT_START_WAIT_MS);
       const tooEarly = this.cfg.minWatchMs !== undefined && now - from < this.cfg.minWatchMs;
-      if (now - Math.max(from, last) >= p.quietMs && !clientPending && !tooEarly) return { stop: 'quiet' };
+      const quietOver = now - Math.max(from, last) >= p.quietMs && !clientPending;
+      const quietNow = quietOver && !tooEarly;
       // The cap never cuts the minimum watch of server JS short (a small settleMs makes 3 x settleMs shorter than it).
-      if (now - from >= Math.max(p.capMs, this.cfg.minWatchMs ?? 0)) return { stop: 'cap' };
+      const capNow = now - from >= Math.max(p.capMs, this.cfg.minWatchMs ?? 0);
+      this.dropStaleMark();
+      if ((quietNow || capNow || (this.barrierOn && quietOver)) && p.mode === 'fast' && this.tentative) return { checkProof: true };
+      // Flush barrier: the quiet period is over and a live mark has both copies in fxserver.log, so the STDERR lines written
+      // before it are in the file. This replaces the fixed minimum watch of server JS.
+      if (this.barrierOn && quietOver && this.markConfirmed()) {
+        this.barrierConfirmedAt ??= now;
+        this.barrierMarkAt ??= this.markSentAt;
+        return { stop: 'barrier' };
+      }
+      if (quietNow) return { stop: 'quiet' };
+      if (capNow) return { stop: 'cap' };
+      if (this.barrierOn && quietOver && this.markNonce === undefined && this.marksSent < FLUSH_MAX_MARKS) return { sendMark: true };
     } else {
       if (now - this.cfg.t0 >= this.cfg.timeoutMs) return { stop: 'timeout' };
       if (this.startingAt !== undefined && now - this.startingAt >= this.hungMs && now >= this.nextHungCheckAt) return { checkHung: true };
     }
     if (!o.anyServerChannel && this.startedAt === undefined && now - this.cfg.t0 >= Math.min(this.cfg.timeoutMs, s)) return { stop: 'no-channel' };
     return {};
+  }
+
+  /**
+   * The nearest future moment at which check() could return a stop, so the wait loop can wake exactly then instead of
+   * rounding up to the next poll. After the wake-up the caller still reads once more before it decides.
+   */
+  nextDeadline(now: number, bridgeLive: boolean): number | undefined {
+    const c: number[] = [];
+    const certain = this.certainFailTime();
+    if (certain !== undefined) c.push(certain + this.graceMs);
+    const s = this.cfg.settleMs;
+    const from = this.from;
+    if (from !== undefined) {
+      const p = this.windowParams(bridgeLive);
+      const last = p.mode === 'fast' ? this.lastRelevantAt : this.lastExtendAt;
+      c.push(Math.max(from, last) + p.quietMs);
+      c.push(from + Math.max(p.capMs, this.cfg.minWatchMs ?? 0));
+      if (this.cfg.minWatchMs !== undefined) c.push(from + this.cfg.minWatchMs);
+      if (this.cfg.expectClient === true && this.clientStartedAt === undefined) c.push(from + (this.cfg.clientWaitMs ?? CLIENT_START_WAIT_MS));
+      c.push(from + s * 3);
+    } else {
+      c.push(this.cfg.t0 + this.cfg.timeoutMs);
+      c.push(this.cfg.t0 + Math.min(this.cfg.timeoutMs, s));
+      if (this.startingAt !== undefined) c.push(this.startingAt + this.hungMs, this.nextHungCheckAt);
+    }
+    // While a mark is out its copies can come with any read: poll a little faster than the normal interval.
+    if (this.markOutstanding) c.push(now + 250);
+    const future = c.filter((t) => t > now);
+    return future.length > 0 ? Math.min(...future) : undefined;
   }
 
   /**

@@ -272,11 +272,29 @@ describe('mcp_bridge Lua sources', () => {
         expect(fnBody(world, 'nativeMove')).toContain('if GetGameTimer() > budgetEnd then break end');
       });
 
-      it('live test: teleport reads the coords again after half a second and only counts a stable arrival', () => {
+      it('live test: teleport reads the coords again within half a second and only counts a stable arrival', () => {
         const h = world.slice(world.indexOf('HANDLERS.teleport'), world.indexOf('HANDLERS.look'));
-        expect(h).toContain('Wait(500)');
+        // R1: the fixed Wait(500) became a per-frame wait that ends early once the entity has stopped and never runs longer.
+        expect(h).not.toContain('Wait(500)');
+        expect(h).toContain('waitSettled()');
         expect(h).toContain('and drift < 2.0');
         expect(util).toMatch(/settled = 'vec', drift = 'num'/);
+        const w = fnBody(world, 'waitSettled');
+        expect(world).toContain('local SETTLE_MIN_MS, SETTLE_QUIET_MS, SETTLE_MAX_MS = 300, 200, 500');
+        expect(w).toContain('if elapsed >= SETTLE_MAX_MS then return end');
+        expect(w).toContain('nt(HasCollisionLoadedAroundEntity(ent))');
+        expect(w).toContain('not nt(IsEntityInAir(ent))');
+        expect(w).toContain('now - movedAt >= SETTLE_QUIET_MS');
+        expect(w).toContain('Wait(0)');
+      });
+
+      it('R1: the command wait polls every frame and qb-target skips the focus wait when it found no target', () => {
+        const h = world.slice(world.indexOf('HANDLERS.teleport'), world.indexOf('HANDLERS.look'));
+        expect(h).toMatch(/Wait\(0\)\s+arrived = reached\(\)/);
+        expect(h).not.toMatch(/Wait\(100\)\s+arrived/);
+        // qb-target is polled every frame while waiting for a target.
+        expect(world).toMatch(/not success do[^]*?Wait\(0\)\s+success = nt\(/);
+        expect(world).toContain("if spec.focus and not (spec.res == 'qb-target' and success == false) then");
       });
 
       it('review: teleport words from the client are reduced to fixed values, commandSkipped only comes from the server', () => {
@@ -431,7 +449,7 @@ describe('mcp_bridge Lua sources', () => {
 
     it('ping reports the framework and the player feature', () => {
       expect(main).toContain('McpFramework.detect()');
-      expect(main).toContain("features = { 'input', 'player', 'world', 'canary' }");
+      expect(main).toContain("features = { 'input', 'player', 'world', 'canary', 'bootid', 'flushmark' }");
       expect(main).not.toContain('qb_state');
       expect(main).toContain('mcp_bridge_framework');
       expect(main.split('\n')[5]).toContain('player actions');

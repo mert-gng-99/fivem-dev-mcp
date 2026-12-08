@@ -359,6 +359,34 @@ end
 -- always arrives before the server gives up: command wait 8 s at most, then the native move until this budget ends.
 local TELEPORT_BUDGET_MS = 24000
 
+-- Waits until the moved entity has stopped, instead of a fixed half second. It ends once at least SETTLE_MIN_MS have
+-- passed, the collision around the entity is loaded, the entity is not in the air and its position has not changed by
+-- more than 5 cm for SETTLE_QUIET_MS. A fall, a push out of a building or a script that keeps moving the player holds
+-- it up to SETTLE_MAX_MS, which is the old fixed wait.
+local SETTLE_MIN_MS, SETTLE_QUIET_MS, SETTLE_MAX_MS = 300, 200, 500
+local function waitSettled()
+    local t0 = GetGameTimer()
+    local veh = GetVehiclePedIsIn(PlayerPedId(), false)
+    local ent = veh ~= 0 and veh or PlayerPedId()
+    local last = GetEntityCoords(ent)
+    local movedAt = t0
+    while true do
+        Wait(0)
+        local now = GetGameTimer()
+        local cur = GetEntityCoords(ent)
+        if dist3(cur, last) > 0.05 then
+            last = cur
+            movedAt = now
+        end
+        local elapsed = now - t0
+        if elapsed >= SETTLE_MAX_MS then return end
+        if elapsed >= SETTLE_MIN_MS and now - movedAt >= SETTLE_QUIET_MS
+            and nt(HasCollisionLoadedAroundEntity(ent)) and not nt(IsEntityInAir(ent)) then
+            return
+        end
+    end
+end
+
 HANDLERS.teleport = function(spec, out)
     local budgetEnd = GetGameTimer() + TELEPORT_BUDGET_MS
     local ped = PlayerPedId()
@@ -389,7 +417,8 @@ HANDLERS.teleport = function(spec, out)
         local deadline = GetGameTimer() + (isWp and 8000 or 5000)
         local arrived = false
         while GetGameTimer() < deadline and not arrived do
-            Wait(100)
+            -- Every frame: the position is the signal, a fixed 100 ms step only added to the wait.
+            Wait(0)
             arrived = reached()
         end
         if not arrived then
@@ -413,7 +442,7 @@ HANDLERS.teleport = function(spec, out)
     local distance = isWp and dist2(to, gx, gy) or dist3(to, { x = gx, y = gy, z = goalZ })
     -- Read again after half a second: a point inside a building or under a surface makes the game push the ped out
     -- (live test: 11 to 30 m up), and a script may move the player right after the teleport.
-    Wait(500)
+    waitSettled()
     -- A z below the ground (or with no collision under it) lets the ped fall through the map. Live: "arrived" with
     -- distance 0.98 while z went 28, 9, -21, -63. Still going down fast after half a second: watch up to 1.5 s, and a
     -- drop of more than 6 m is a fall (a legitimate drop of 2 m lands within 0.7 s). Then put the player back.
@@ -637,7 +666,8 @@ HANDLERS.targetOpen = function(spec, out)
         success = false
         local untilAt = GetGameTimer() + spec.waitMs
         while GetGameTimer() < untilAt and not success do
-            Wait(50)
+            -- Every frame: qb-target flips the flag within a frame or two of the aim, a 50 ms step only added to the wait.
+            Wait(0)
             success = nt(try(function() return exports['qb-target']:IsTargetSuccess() end))
         end
     else
@@ -645,7 +675,8 @@ HANDLERS.targetOpen = function(spec, out)
     end
 
     local focused = false
-    if spec.focus then
+    -- qb-target said after waitMs that nothing is under the crosshair: no page opens, so waiting for NUI focus only costs 0.6 s.
+    if spec.focus and not (spec.res == 'qb-target' and success == false) then
         local fc = spec.focusControl or (spec.res == 'qb-target' and 238 or 24)
         for _ = 1, 4 do
             SetControlNormal(0, fc, 1.0)

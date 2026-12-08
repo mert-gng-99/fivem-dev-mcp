@@ -567,3 +567,46 @@ describe('review fixes', () => {
     expect(text(await call(ctx2, 'look_at', { x: 1, y: 2, z: 3 }))).not.toMatch(/pitch limit/);
   });
 });
+
+describe('R1: target list costs less', () => {
+  const noTarget = (res: string) => (r: BridgeWorldRequest, ) =>
+    r.action === 'targetOpen' ? { target: { res, success: res === 'qb-target' ? false : undefined, focused: false, aim: { hit: false, pedDistance: 3 } } } : { released: true };
+
+  it('reads the options in one NUI session and never asks the bridge for the focus flag', async () => {
+    let probes = 0;
+    const { ctx, log } = setup({
+      world: qbWorld(),
+      bridge: {
+        input: async (r: BridgeInputRequest) => {
+          probes++;
+          return { ok: true, kind: r.kind, nuiFocused: true, pauseMenu: false };
+        },
+      },
+    });
+    const t = text(await call(ctx, 'target', { list: true }));
+    expect(t.split('\n')[0]).toBe('OPTIONS 2 (qb-target)');
+    expect(probes).toBe(0);
+    expect(log.wsUrls).toHaveLength(1);
+    expect(log.closed).toBe(1);
+  });
+
+  it('qb-target that found no target: one more read, not three, and no focus note', async () => {
+    const { ctx, log } = setup({ world: qbWorld([]), worldReply: noTarget('qb-target') as never });
+    const r = await call(ctx, 'target', { list: true });
+    const t = text(r);
+    expect(t).toContain('reason: qb-target reported no target under the crosshair');
+    expect(t).not.toMatch(/did not get NUI focus/);
+    expect(log.sent.filter((s) => s.method === 'Page.getFrameTree')).toHaveLength(2);
+  });
+
+  it('ox_target gives no success flag, so it keeps its three retries', async () => {
+    const world = qbWorld([]);
+    const { ctx, log } = setup({
+      world,
+      resources: [{ name: 'ox_target', state: 'started' }],
+      worldReply: noTarget('ox_target') as never,
+    });
+    await call(ctx, 'target', { list: true });
+    expect(log.sent.filter((s) => s.method === 'Page.getFrameTree')).toHaveLength(4);
+  });
+});

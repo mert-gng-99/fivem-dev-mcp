@@ -1,6 +1,7 @@
 // Small helpers around the bridge's /input route that the input tools share.
 import type { AppContext } from './context.js';
 import { FivemMcpError } from './errors.js';
+import { stashProbe, takeProbe } from './nuiSession.js';
 import type { BridgeInputResponse, BridgePingResponse } from './types.js';
 
 /** True when the installed bridge says it can do POST /input. A missing entry means "too old". */
@@ -21,6 +22,21 @@ export async function probeBridge(ctx: AppContext, player?: number): Promise<Pro
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message.slice(0, 200) : 'probe failed' };
   }
+}
+
+/**
+ * The probe runVerified took just before the action, when this call has one (once, at most PROBE_REUSE_MS old), else a new one.
+ * Only the path choice of press_key uses it: nothing happens between the two moments.
+ */
+export async function probeBeforeAction(ctx: AppContext, player?: number): Promise<Probe> {
+  return takeProbe<Probe>(player) ?? probeBridge(ctx, player);
+}
+
+/** probeBridge, and keeps the answer for the action that follows in the same tool call. */
+export async function probeAndStash(ctx: AppContext, player?: number): Promise<Probe> {
+  const p = await probeBridge(ctx, player);
+  stashProbe(player, p);
+  return p;
 }
 
 /** How to turn OS input on, for error texts. */

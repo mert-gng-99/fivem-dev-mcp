@@ -58,7 +58,7 @@ Restart and read the logs:
 | `server_command` | run a server console command |
 | `read_server_log` | page through `fxserver.log` with a cursor |
 | `read_client_console` | page through the F8 console from the client log file. `live: true` asks for the F8 socket and only works with `devcon` set to `lazy` |
-| `wait_for_log` | wait until a line matching a pattern shows up |
+| `wait_for_log` | wait until a line matching a pattern shows up. A print of a resource matches as soon as the bridge sees it, without waiting for the `fxserver.log` flush |
 | `client_command` | run a command on the game client as if typed in F8. It goes through the bridge, needs a player in game, and its output comes from the client log |
 
 Run code and tests:
@@ -384,11 +384,27 @@ These options are shared:
 
 | Option | Meaning |
 | --- | --- |
-| `settleMs` | how long to watch the logs, default 2000 with the bridge event channel, else 6000, at most 15000 |
+| `settleMs` | how long to watch the logs, default 700 when the bridge ring and the client log both answer (see below), else 2000 with the bridge event channel, else 6000, at most 15000 |
 | `expect` | text that should show up in the logs, the result is `NO_MATCH` when it does not. `expectRegex` makes it a regex |
 | `resource` | the resource under test. Its errors go in `errors`, the rest in `otherErrors` |
 | `screenshot` | take a screenshot after the action, with the game image and the UI image |
 | `diffPlayer` | read accounts, items, job, gang and status before and after and report the difference. Default false |
+
+The short settle. A plain input call (no `expect`, no `diffPlayer`, no `screenshot`, no `settleMs`, and a resource without
+server JS) watches the logs for 700 ms instead of 2 s when the bridge event ring and the client log both answer. The ring
+is about 0.1 s behind and the client log has almost no lag, so the error of a handler that fails at once is in the
+result. The result says `settleRule: short`, prints a note, and an OK carries the words `short window` in its head line,
+for example `RESULT OK via control (short window 812 ms, later errors show under LATE ERRORS)`. A handler that waits and fails later, for example after
+1.5 s, is not in that result. It shows under LATE ERRORS at the top of the next verifying call. When the action should
+leave a line in the bridge ring (a control or command press, a teleport) and the line does not show up, the ring is not
+proven live and the full 2 s wait runs. When the ring or the client log stops answering during the short wait, the full
+wait runs too. With `expect` the call stops 0.3 s after the match anyway, so it keeps the full wait only for the case
+that nothing matches. An OK that ended early on its `expect` line says so the same way: `settleRule: expect`, the
+`short window` words in the head line and a note, because a handler that fails after its success line is not in it. Inside a scenario the final drain still covers every error after the steps.
+
+One NUI debugger session serves a whole input call, and a whole scenario run. The before look, the click or key and the
+after look share it, the pages of a server with 60 NUI resources are asked at once, and the session is closed when the
+call or the run ends. A session older than 4 s or idle for 2.5 s is replaced by a new one.
 
 Besides errors, the result lists up to 10 plain log lines from the server and the F8 console that came after the
 action, only from `resource` when you pass it. A success print that is missing there is a hint by itself. The UI part
@@ -412,7 +428,8 @@ keep a hidden copy of a button ahead of the one you see. `nui_state` lists hidde
 something (text, a picture, a field, a background or a border). `includeText` returns only text of elements on
 screen.
 
-`scripts/call.mjs` starts a new MCP process for every run, so snapshot ids and screenshot sizes are gone at the next
+`scripts/call.mjs` ends as soon as the server has closed its output after the last call, with a hard stop after 5 s.
+It starts a new MCP process for every run, so snapshot ids and screenshot sizes are gone at the next
 run. Put the calls that need them in one JSON array. `"$snapshotId"` in a later call's arguments is replaced with the
 id the last snapshot returned.
 
@@ -604,8 +621,7 @@ PASS becomes PASS_WEAK.
 
 After the last step the run watches the logs for `drainMs` and fails on an error of the resource. The default is 6000,
 which covers the log file flush. It is 2000 only when the bridge channel was proven in this session, by the same
-self-check or canary the restart window uses, and the resource has no server JS. The canary of the restart at the start
-of the run is looked at before the drain, so a long first run can already get the short drain. `0` skips the drain. The report states that window and why it was chosen. A `restart` step starts a new log
+self-check or canary the restart window uses, and the resource has no server JS. The canary, which the run asks for at its start, is looked at before the drain, so a long first run can already get the short drain. `0` skips the drain. The report states that window and why it was chosen. A `restart` step starts a new log
 period, so lines of the old instance never count for the steps after it. Money and item checks compare with a
 `snapshot` step of the same run. An account name that does not exist fails the check, so a typo cannot pass with a
 delta of 0. Game text and log text in the report stays inside untrusted blocks. A run is capped at 60 steps and 120
@@ -655,15 +671,74 @@ scenario starts with a `restart` step of the same resource and asks nothing more
 `settleMs` or `timeoutMs`), that step reuses the restart that just passed. Live, a deliberate logic bug (the reward
 logged success but paid no cash) passed the restart and failed the scenario at its money check, in 9.2 s.
 
-The third is the short restart window. The first restart in a session always waits the full quiet window, 6 s after the
+The third is the short restart window. A restart without any proof waits the full quiet window, 6 s after the
 last relevant log line. A shorter window is used only when the bridge event channel has proven in this session that it
 delivers every line the server log has. Two proofs count. The self-check compares, at least 8 s after a restart, the
 warnings and errors in the log file with the bridge events of that restart, line by line and with their counts, and
-needs 3 distinct lines that both channels carried. The canary is the proof of a clean session: at the first restart of a
-session, after the verdict is built, the MCP server asks the bridge to print four fixed lines (two warnings and two lines
+needs 3 distinct lines that both channels carried. The canary is the proof of a clean session: the `status` tool and the very start of `restart_and_verify` and
+`run_scenario` ask the bridge to print four fixed lines (two warnings and two lines
 formatted like a `SCRIPT ERROR`, each with `MCP-CANARY`, a random nonce of the session and a note that it is a test
-line), and at least 8 s later checks that each one reached both the bridge channel and `fxserver.log` with the same key
-and level. Live, the short window was on from the second restart that came 8 s or more after the first.
+line). The MCP server then looks for them every 0.75 s and counts the proof as soon as each one reached both the bridge
+channel and `fxserver.log` with the same key and level. That takes about 2.5 s after the lines were printed and at most
+about 5 s, because fxserver.log lags. Before 8 s after printing, a missing line only means waiting. A line that the file
+has and the bridge lacks is a real gap only after 8 s and after a second bridge read that came at least a second after
+the file showed the line. A log file that was rotated since the lines were printed gives waiting as well.
+
+A restart that begins while the canary is only sent starts with a tentative short window. At the point where that window
+would end, the proof is checked once more. A proven channel ends the window there. Anything else switches to the full
+window, which counts from the last relevant line, so the switch neither ends the window early nor restarts its quiet
+time. The result says which of the two happened. A restart of a resource with server JS uses the short window only with the flush barrier described below. Without it, such a restart never uses the short window.
+The proof belongs to one run of the bridge. `/ping` reports a random `bootId` (feature `bootid`) and the event
+counter, and the MCP server drops the proof when the boot id changes or the counter goes back, then asks for a new
+canary. When the bridge refuses a canary because of its rate limit, that answer is final for this session until the
+retry time it names: the restart uses the full window and says that the canary was rate limited. It is not a gap.
+
+The bridge prints at most 30 canaries per hour, so many MCP processes on one server used to fall back to the full
+window. A process that proves the channel now writes the proof to `canary-proof.json` in the local state directory
+(`devconStateDir`, never the repository). The file holds the bridge `bootId`, the `fxserver.log` path, the event counter
+and the time, and no token and no nonce. A new process reuses it without printing a canary only when the boot id is the
+same, the event counter did not go back, the log path is the same, the proof is younger than 30 minutes and no gap or
+ring overflow was recorded. Any other case ignores the file, and a changed boot id, an expired proof, a corrupt file or an
+overflow also delete it. The deferred self-check of every restart still runs. A gap found by any process replaces the
+proof with a gap record for that bridge boot, kept for 30 minutes: a process that confirms an older canary after that
+does not write its proof back, and no process uses a proof of that boot, its own included. A process that holds a proof
+looks at the file again when a short window would end, and drops the proof when the file is gone or holds a gap record. The result names the reuse in the canary detail.
+
+The manifest of the restarted resource is read again at every restart when its file changed (time and size), so a server
+JS file or a client script added during the session gets the right window and the right client check. A script file the
+manifest names by its path that does not exist is named in the head line of the result (`SCRIPT FILE(S) NAMED BY THE
+MANIFEST DO NOT EXIST`) and in a note. FXServer only warns about it and starts the resource without that code, so it is
+not a FAIL, but a PASS never hides it.
+
+With `then`, or with a `restart` step in a scenario (and no `runTests` on it), the restart may return as soon as the
+start is confirmed: a trusted `Started` line, the client start when one is expected, and no error through the 0.5 s grace
+for a traceback. The rest of its log window (4 s short, the full window, or the 11 s rule of server JS) keeps running
+next to the next steps and is judged before the final verdict. An error of the resource in that window makes the restart
+step and the scenario FAIL, named as the restart. A scenario that is shorter than the window waits for the rest of it,
+and a second restart step waits for the window of the first. A plain `restart_and_verify` without `then` keeps its
+blocking window. The final result of the restart is shown after the scenario, not the early one.
+
+The flush barrier for server JS is off until you validate it. Node writes unhandled promise rejections to its STDERR
+stream, and txAdmin copies that stream to `fxserver.log` up to about 5 s late. Without the barrier a restart of a
+resource with server JS waits at least 11 s after the start. With the barrier, the restart waits for its normal quiet
+period (4 s when the canary proved the channel, 6 s otherwise), then asks the bridge for one mark. The bridge writes
+one fixed line to the node STDERR stream and one to stdout, both with a random nonce. The window ends as soon as both
+copies are whole lines of `fxserver.log`, because the file keeps the order inside one stream, so every STDERR line
+written before the mark is in the file. A line of the resource that appears after the mark was sent makes that mark
+stale and a new one is sent, at most three per restart. The fixed 11 s rule stays as the limit. If the mark cannot be
+sent or its copies do not arrive in time, the window ends by the fixed rule and the result says so in the note
+`server JS flush barrier` and in `window.flushBarrier`. The result only says the barrier ended the window (`endedBy`
+is `barrier`) when a live mark was confirmed. The mark lines are removed from every read like canary lines.
+
+The barrier needs a validation record, so it never runs on a guess. Run `node scripts/validate-flush.mjs` once per
+FXServer build, with the server running, the bridge updated and restarted (feature `flushmark`), the dev gate open
+(no untrusted player online). It creates a scratch JS resource, restarts it 30 times while it prints a lot, raises a
+`console.error`, a raw STDERR write, a rejection from a 3 s timer callback, a rejection three promise steps deep and a
+rejection from an async export, sends a mark after the 4 s horizon, and checks that every one of those STDERR lines is in
+`fxserver.log` before the STDERR copy of the mark. Only when all 30 trials pass does it write
+`flush-validation.json` into the local state folder (`devconStateDir`, outside the repository), with the FXServer build
+string of `info.json` and the path of the log file. A different build or log file, a missing record or a bridge without
+the `flushmark` feature turns the barrier off again. The script removes its scratch resource when it ends. It takes about 8 minutes. `--dry` (or fewer than 30 trials) runs without writing a record, and a failing full run overwrites an older passing record so the barrier stays off.
 
 The canary route is `POST /canary`. It passes the same token and dev gate checks as the other dev routes, accepts
 nothing but the 16 hex characters of the nonce, prints nothing else, and allows one call per 10 s and 30 per rolling
@@ -674,8 +749,8 @@ ERRORS block. A line of another resource that prints the same words is not hidde
 
 Any real gap turns the short window off for the rest of the session: a warning or error that the file has and the bridge
 never delivered, in a self-check, in a canary check or in the window of a restart. Lines that node writes to STDERR never
-reach the bridge, so they are left out of that comparison. Instead, a resource with server JS never gets the short
-window, its window lasts at least 11 s after the start, its scenario drain is always the full 6 s, and an input tool
+reach the bridge, so they are left out of that comparison. Instead, a resource with server JS gets the short window only
+with the flush barrier, its window lasts at least 11 s after the start unless a confirmed mark ends it earlier, its scenario drain is always the full 6 s, and an input tool
 given that resource waits 6 s after the action instead of 2 s. A full bridge
 buffer or a missing log file makes the check inconclusive, which keeps the full window. `thorough: true` forces the full
 window at any time.
@@ -722,7 +797,10 @@ STDERR line that names no resource (a `DeprecationWarning`, or a rejection with 
 the resource's own when it has server JS, with a note that another JS resource may have printed it. Live, a `DEP0005`
 warning used to land under unrelated with a PASS and 0 warnings. With a player in game and a resource that has client
 scripts or a NUI page, a PASS also needs the client to report its own start of the new instance. Without it the status
-is `INCOMPLETE`. If the bridge buffer (5000 events) overflows, the window falls back to the full one, and when the log
+is `INCOMPLETE`. With no player in game, a PASS of a resource that has client or shared scripts or a NUI page is written
+`PASS_SERVER_ONLY` in the head line, because the client code never ran. Only the word changes. The status value in the
+result stays `PASS` (`serverOnly: true` is set), so `then`, `runTests` and the reuse of a restart in a scenario work as
+before. The restart line of a scenario says it too. If the bridge buffer (5000 events) overflows, the window falls back to the full one, and when the log
 file could not cover the lost lines the status is `INCOMPLETE`.
 
 A start that the bridge still reports as starting 10 s after its Starting line ends as TIMEOUT with `hungStart: true`.
@@ -736,6 +814,34 @@ Not measured or not tried live: a dev lock or an untrusted player that joins in 
 60 s, `look_at` with `netId` or `spawnId`, ox_target, `wait_ui` with `nui_devtools` off, the bridge path for commands on
 a server that allows it, the 60 s limit of a deferred self-check, and how many tool calls an agent saves with these
 tools.
+
+## Short answers
+
+A clean PASS of `restart_and_verify` is one head line plus a short block: status, resource, window mode and times,
+the phase times and the cursor. A clean PASS on the short window is compact too, at most about 1.6k characters: the
+head line keeps the `short window` token and says the window sentence once, and the reason for the short window stays
+in the block. Lua check warnings (counted in the head line), the flush barrier state of a server JS window and a
+client channel that was not watched stay in a compact PASS. The cursor token is short because log paths are kept in a table of the process, not in the token. Window reason, channel flags, coverage detail and the lists of other resources print only
+when something is not plain: a short window, a missing script file, an error, a warning, a gap, an overflow, a hung start, a flood, a cap, old
+instance errors, an error of another resource, failed tests or `PASS_SERVER_ONLY`. Notes always print. `verbose: true`
+prints everything. A passing scenario report leaves out the covered line and the drain note that a PASS does not need.
+A FAIL leads with the first error, its file and line, and shows the code around it. It keeps the lead error with a short
+trace, one more error in brief, a count of the rest and every honesty field (gap, overflow, hung start, tests), and stays
+near 2.5k characters. `verbose: true` prints everything.
+`status` prints the missing steps first, then one compact block with the same field names, without paths, limits and the
+fixed input notes, at most about 1.2k characters when all is well. The three warnings that describe a normal private dev
+server (bridge dev routes on, RCON password with the server on 0.0.0.0, `sv_maxclients` above 8) are named in one line.
+Every other security warning prints in full, and `status` with `verbose: true` prints the full report and all warnings.
+
+When the RCON reply to the `ensure` of a restart is lost, the command is never sent again. After 2 s without a start
+line the restart asks the bridge for the lifecycle lines of the resource after its mark and for the resource state. A
+start line of the new instance there is a trusted start and the watch goes on as normal. Only when the ring shows no stop
+and no start and the state is not starting or stopping does a TIMEOUT say that the command most likely never ran. A stop
+line or a state in progress says that it did run, and a bridge that cannot be asked says that it is unknown. When two
+probes 2 s apart both show nothing (no stop, no start, no start or stop under way, no line of the resource), the wait
+ends with that TIMEOUT about 4 s after the lost reply instead of at the full timeout. For 10 s after an RCON reply timed
+out, a restart in the same MCP process sends `refresh` and `ensure` through the bridge when the server allows the bridge
+to run them, because the server most likely dropped the command under its RCON limit, which every RCON client shares.
 
 ## Things to know
 

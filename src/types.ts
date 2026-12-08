@@ -52,6 +52,11 @@ export interface Cursor {
   bridge?: number;
   /** Set by a mark taken while the bridge was down: only bridge events from this time (ms) on are new. */
   bridgeAfter?: number;
+  /**
+   * wait_for_log only: console lines of resources that were delivered from the bridge ring and whose copy in fxserver.log
+   * has not been seen yet, as a count per short hash of the line text. The late file copy is dropped against it.
+   */
+  ringSeen?: Record<string, number>;
 }
 
 export type CursorToken = string;
@@ -362,6 +367,10 @@ export interface BridgePingResponse extends BridgeOk {
   security?: BridgeSecurity;
   /** Feature flags, e.g. "input", "player". A missing entry means the installed bridge is too old. */
   features?: string[];
+  /** Random id of this start of the bridge (feature "bootid"). A different value means the bridge restarted. */
+  bootId?: string;
+  /** The seq the next ring event gets. It goes down when the bridge restarts. */
+  eventSeq?: number;
   /** Detected framework (bridge with the player feature). Every field is optional. */
   framework?: BridgeFrameworkInfo;
 }
@@ -626,6 +635,18 @@ export interface BridgeCanaryRequest {
 export interface BridgeCanaryResponse extends BridgeOk {
   /** How many canary lines the bridge printed. */
   printed: number;
+}
+
+export interface BridgeFlushMarkRequest {
+  /** 16 lower case hex characters chosen by the MCP server. */
+  nonce: string;
+}
+
+export interface BridgeFlushMarkResponse extends BridgeOk {
+  /** Lines the bridge printed to stdout. */
+  printed: number;
+  /** flush.js wrote the stderr copy. False means the node part of the bridge is not running: the mark is useless. */
+  stderr: boolean;
 }
 
 export interface BridgeCommandResponse extends BridgeOk {

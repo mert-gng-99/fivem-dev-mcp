@@ -24,6 +24,11 @@ async function main(): Promise<void> {
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());
   await server.connect(new StdioServerTransport());
+  // Warm the resource index in the background (a cold scan took about 0.6 s live). Read only. A restart re-reads the
+  // target manifest itself and rescans on an unknown name, so a warm index never gives a stale verdict.
+  void Promise.resolve()
+    .then(() => ctx.resources.list())
+    .catch(() => undefined);
 }
 
 main().catch((e: unknown) => {

@@ -4,9 +4,11 @@ import { guardCommand, tokenizeConsole } from './console.js';
 import type { AppContext } from './context.js';
 import { FivemMcpError } from './errors.js';
 import { OS_INPUT_HOWTO, probeBridge, requireOs } from './inputBridge.js';
+import type { Probe } from './inputBridge.js';
 import { guardClientCommand } from './tools/gameTools.js';
 import type { KeyDef } from './keys.js';
-import { checkScale, cssToImage, imageToCss, resourceOfHost, withNui } from './nui.js';
+import { checkScale, cssToImage, imageToCss, resourceOfHost } from './nui.js';
+import { leaseNui, withLeasedNui } from './nuiSession.js';
 import type { NuiDevtools, NuiFrame, Viewport } from './nui.js';
 import { countDrawn, decodePng, downscale, encodePng, flattenPixels, MIN_DRAWN_PIXELS } from './png.js';
 import { assertOsText, assertUsableWindow, mapImagePoint, normalizeToVirtual } from './osInput.js';
@@ -46,6 +48,8 @@ export interface FrameSummary {
   text?: string;
   /** 32-bit hash of the on-screen text, only when asked for. */
   textHash?: number;
+  /** Set by scan when the page did not answer (a reload between the frame list and the read): its state is unknown. */
+  unread?: true;
 }
 
 interface Entry {
@@ -91,27 +95,34 @@ async function scan(nui: NuiDevtools, opts: { includeText?: boolean; only?: stri
   if (!rootFrame) throw new FivemMcpError('NUI_NOT_FIVEM', 'no root page');
   const rootInfo = await nui.evaluate<RootInfo>(rootFrame, 'ROOT_INFO');
   const seen = new Map<string, number>();
-  const entries: Entry[] = [];
+  const picked: { frame: NuiFrame; iframe: RootIframe | undefined }[] = [];
   for (const frame of frames) {
     if (frame.isRoot) continue;
     const n = seen.get(frame.resource) ?? 0;
     seen.set(frame.resource, n + 1);
     if (opts.only !== undefined && frame.resource !== opts.only) continue;
-    const iframe = rootInfo.iframes.find((f) => resourceOfHost(f.host) === frame.resource && f.index === n);
-    let summary: FrameSummary;
-    try {
-      summary = await nui.evaluate<FrameSummary>(frame, 'FRAME_SUMMARY', { includeText: opts.includeText === true, textMax: 1500, ...(opts.hash === true ? { hash: true } : {}) });
-    } catch {
-      summary = { href: '', title: '', iw: 0, ih: 0, visible: false, hasFocus: false, active: null };
-    }
-    entries.push({ frame, ...(iframe ? { iframe } : {}), summary, visible: (iframe?.visible ?? true) && summary.visible });
+    picked.push({ frame, iframe: rootInfo.iframes.find((f) => resourceOfHost(f.host) === frame.resource && f.index === n) });
   }
+  // One request per frame, all sent at once: the debugger answers them in parallel, so a server with 60 pages costs
+  // about one round trip instead of 60.
+  const args = { includeText: opts.includeText === true, textMax: 1500, ...(opts.hash === true ? { hash: true } : {}) };
+  const summaries = await Promise.all(
+    picked.map((p) =>
+      nui.evaluate<FrameSummary>(p.frame, 'FRAME_SUMMARY', args).catch((): FrameSummary => ({ href: '', title: '', iw: 0, ih: 0, visible: false, hasFocus: false, active: null, unread: true })),
+    ),
+  );
+  const entries: Entry[] = picked.map((p, i) => ({
+    frame: p.frame,
+    ...(p.iframe ? { iframe: p.iframe } : {}),
+    summary: summaries[i]!,
+    visible: (p.iframe?.visible ?? true) && summaries[i]!.visible,
+  }));
   return { rootFrame, rootInfo, entries };
 }
 
 /** Frame names and whether each is visible or focused. Used by runVerified for the before/after UI diff. */
 export async function uiFrames(ctx: AppContext): Promise<UiFrame[]> {
-  return withNui(ctx.nuiFactory(), async (nui) => {
+  return withLeasedNui(ctx, async (nui) => {
     const s = await scan(nui, { hash: true });
     // A frame keeps DOM focus after its panel hides: only a visible frame counts as focused.
     return s.entries.map((e) => ({
@@ -119,6 +130,8 @@ export async function uiFrames(ctx: AppContext): Promise<UiFrame[]> {
       visible: e.visible,
       focused: e.visible && e.summary.hasFocus,
       ...(typeof e.summary.textHash === 'number' ? { textHash: e.summary.textHash } : {}),
+      // Not read is not hidden: a diff or a closed check must not count it as closed.
+      ...(e.summary.unread === true ? { unread: true as const } : {}),
     }));
   });
 }
@@ -165,6 +178,8 @@ export interface NuiStateArgs {
   /** List hidden frames in full too (default: only their names under hiddenFrames). */
   allFrames?: boolean | undefined;
   player?: number | undefined;
+  /** Internal (target tool): do not ask the bridge for the NUI focus flag. */
+  skipProbe?: boolean | undefined;
 }
 
 export async function nuiState(ctx: AppContext, a: NuiStateArgs): Promise<{ data: Record<string, unknown>; notes: string[] }> {
@@ -173,9 +188,9 @@ export async function nuiState(ctx: AppContext, a: NuiStateArgs): Promise<{ data
   if (image && a.imageLayer === undefined && a.imageWidth === undefined && screenshotSizesDiffer()) {
     notes.push(`the newest screenshot returned two images of different sizes: boxes are in pixels of the ${lastScreenshotSize()?.layer ?? 'ui'} image (${image.width}x${image.height}). Pass imageLayer to pick the other one`);
   }
-  const probe = await probeBridge(ctx, a.player);
-  if (!probe.ok) notes.push(`the bridge probe failed (${probe.error}): nuiFocused and pauseMenu are unknown`);
-  return withNui(ctx.nuiFactory(), async (nui) => {
+  const probe: Probe = a.skipProbe === true ? { ok: false, error: 'skipped' } : await probeBridge(ctx, a.player);
+  if (!probe.ok && a.skipProbe !== true) notes.push(`the bridge probe failed (${probe.error}): nuiFocused and pauseMenu are unknown`);
+  return withLeasedNui(ctx, async (nui) => {
     const s = await scan(nui, { includeText: a.includeText === true, ...(a.frame !== undefined ? { only: a.frame } : {}) });
     if (a.frame !== undefined && s.entries.length === 0) {
       throw new FivemMcpError('NUI_FRAME_NOT_FOUND', `no frame for resource "${a.frame}" is open (the frame tree is only read from the root page; open frames: none matched)`);
@@ -292,7 +307,7 @@ export async function nuiPressKey(
 ): Promise<{ frame: string }> {
   const cdp = def.cdp;
   if (!cdp) throw new FivemMcpError('KEY_REFUSED', 'this key has no NUI form');
-  return withNui(ctx.nuiFactory(), async (nui) => {
+  return withLeasedNui(ctx, async (nui) => {
     const s = await scan(nui);
     let target = s.entries.find((e) => e.summary.hasFocus && e.visible);
     if (!target) {
@@ -384,18 +399,18 @@ export async function nuiClick(ctx: AppContext, a: NuiClickArgs): Promise<Action
 
   if (via === 'os') return osClick(ctx, a, button, double);
 
-  let nui: NuiDevtools;
+  let lease: Awaited<ReturnType<typeof leaseNui>>;
   try {
-    nui = ctx.nuiFactory();
-    await nui.connect();
+    lease = await leaseNui(ctx);
   } catch (e) {
     throw backgroundUnavailable(e);
   }
+  const nui = lease.nui;
   try {
     const s = await scan(nui);
     return element ? await clickElement(nui, s, a, via === 'dom', button, double) : await clickPoint(nui, s, a, button, double);
   } finally {
-    nui.close();
+    lease.release();
   }
 }
 
@@ -613,13 +628,13 @@ export async function nuiType(ctx: AppContext, a: NuiTypeArgs): Promise<ActionRe
   const via = a.via ?? 'auto';
   if (a.bringToFront === true && via !== 'os') throw new FivemMcpError('BAD_ARGS', 'bringToFront only works with via "os" (the other paths run in the background)');
   if (via === 'os') return osType(ctx, a);
-  let nui: NuiDevtools;
+  let lease: Awaited<ReturnType<typeof leaseNui>>;
   try {
-    nui = ctx.nuiFactory();
-    await nui.connect();
+    lease = await leaseNui(ctx);
   } catch (e) {
     throw backgroundUnavailable(e);
   }
+  const nui = lease.nui;
   try {
     const s = await scan(nui);
     const named = a.selector !== undefined || a.label !== undefined;
@@ -666,7 +681,7 @@ export async function nuiType(ctx: AppContext, a: NuiTypeArgs): Promise<ActionRe
       hintIfQuiet: 'the text was typed but nothing else changed; some UIs need submit=true or a click on a confirm button',
     };
   } finally {
-    nui.close();
+    lease.release();
   }
 }
 
@@ -715,7 +730,7 @@ const UI_FACTORS = [1, 2, 4];
  * (fromSurface true, no clip) is sent. A smaller picture is made here in Node, not by asking the debugger again.
  */
 export async function captureUiLayer(ctx: AppContext, maxBytes: number): Promise<UiShot | null> {
-  const raw = await withNui(ctx.nuiFactory(), async (nui) => {
+  const raw = await withLeasedNui(ctx, async (nui) => {
     // frames() checks that the page really is the NUI root page before anything is captured.
     const frames = await nui.frames();
     if (!frames.some((f) => f.isRoot)) throw new FivemMcpError('NUI_NOT_FIVEM', 'no root page');

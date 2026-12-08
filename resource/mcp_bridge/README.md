@@ -103,13 +103,24 @@ The older codes `compile_error`, `timeout`, `player_not_found`, `resource_not_st
 removed and are cut to 64 characters) and a `security` object with `devMode`, `devLock`, `lockReason` (only while
 locked), `players`, `untrustedPlayers`, `maxPlayers`, `osAccess`, `execLimits`, `trustLinkLocal`,
 `allowRemotePlayers`, `localAddrsKnown` and `inputLimits` (`maxHoldMs`, `maxControls`, `maxControlId`, `perSecond`,
-`commandMaxLen`) and `worldLimits` (see `/world`). The top level also has `features`, a list of strings: `input`, `player` and `world`.
+`commandMaxLen`) and `worldLimits` (see `/world`). The top level also has `features`, a list of strings: `input`, `player`, `world`, `canary`, `bootid` and `flushmark`. It also has `bootId`, a random 16 character id that changes every time the bridge starts, and `eventSeq`, the number the next event of the ring will get. The MCP server compares them between calls to notice a bridge restart and to drop any proof it holds for the old run. `bootId` is not a secret and gives no access.
 
 `framework` describes what the bridge found: `name` (`qbx`, `qb`, `esx`, `ox` or `none`), `resource`, `version`
 (from the resource metadata, at most 32 characters), `ready` (the resource is started, always true for `none`),
 `forced` (the convar is set to something other than `auto`), `inventory` (`ox_inventory`, `qb-inventory`, `esx` or
 null) and `warning` when the convar is invalid or names a resource that is not started. `/ping` only calls
 `GetResourceState` and `GetResourceMetadata` for this, never an export.
+
+## /flushmark
+
+`POST /flushmark` is used by the server JS flush barrier of `restart_and_verify`. It takes the same token, dev mode and
+dev lock checks as the other dev routes and accepts only `nonce`, exactly 16 lower case hex characters, chosen by the
+MCP server. Anything else is `bad_request`. The route prints one fixed line to stdout (`MCP-FLUSH`, the nonce, the word
+stdout and a note that it is a test line) and calls the export `flushMark` of `server/flush.js`, which writes one fixed
+line to the STDERR stream of the node process. The caller cannot choose any other text and nothing is run as code. The reply
+is `{ ok, printed, stderr }`, and `stderr` is false when the node part is not running. At most 12 marks per minute, then
+`rate_limited` with `retryAfterSec`. `flush.js` checks the nonce again and has its own limit of 12 calls per 10 seconds,
+because any resource can call an export. The bridge now contains one JS file, so it is also a server JS resource.
 
 ## /input
 
@@ -198,8 +209,10 @@ Upgrade note: this version adds `client/world.lua`. Copy the folder over the ins
 `ensure mcp_bridge` in the server console. Without `refresh` the new file is not found and `/world` times out.
 `/ping` lists `world` in `features` once the new bridge runs.
 
-The client checks teleport results with a second read. After the move it waits 500 ms and reads the coords again. The
-reply has `settled` (that second read) and `drift` (its distance from `to`), and `arrived` is true only when the
+The client checks teleport results with a second read. After the move it waits until the player has stopped (at least
+300 ms, the collision around the player is loaded, the player is not in the air and has not moved more than 5 cm for
+200 ms) and at most 500 ms, then reads the coords again. A fall or a push out of a building keeps it waiting the full
+500 ms. The reply has `settled` (that second read) and `drift` (its distance from `to`), and `arrived` is true only when the
 distance to the goal is under 2 m (3 m for a waypoint) and `drift` is under 2 m. A point inside a building or under a
 surface can make the game push the ped out after the move, and `arrived` is then false. The ground search stops after
 24 seconds (`TELEPORT_BUDGET_MS`) and the command wait is at most 8 seconds (5 for `/tp`), so the client answers before the server

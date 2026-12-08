@@ -10,12 +10,13 @@ import { pressKey } from '../input.js';
 import { nuiClick, nuiType, uiFrames } from '../nuiActions.js';
 import { parsePlayerState } from '../playerState.js';
 import type { PlayerState } from '../playerState.js';
-import { analyzeWindow, hasServerJs } from '../restart.js';
-import type { RestartArgs, RestartResult } from '../restart.js';
+import { analyzeWindow, hasServerJs, pendingWindowOf } from '../restart.js';
+import type { PendingWindow, RestartArgs, RestartResult } from '../restart.js';
 import { restartAndVerify } from '../restart.js';
-import { confirmCanary, fastProven, recordVerdict } from '../lateErrors.js';
+import { confirmCanary, fastProven, fastProvenFresh, recordVerdict } from '../lateErrors.js';
 import { formatIssues, sanitizeDeep } from '../tools/common.js';
 import { assertDevAllowed, requireDevStrict, requirePlayerFeature, runTestAction, takeScreenshots } from '../tools/gameTools.js';
+import { currentManifest } from '../resources.js';
 import { renderRestart } from '../tools/restartRender.js';
 import type { Cursor } from '../types.js';
 import { decodeCursor, sanitizeUntrusted, sleep as realSleep } from '../util.js';
@@ -136,6 +137,8 @@ export interface EngineDeps {
   pollMs?: number;
   /** Confirms the canary proof before the final drain is chosen. Default confirmCanary. */
   confirmProof?: (ctx: AppContext) => Promise<unknown>;
+  /** Checks the proof against the running bridge before the short drain. Default fastProvenFresh. */
+  proofFresh?: (ctx: AppContext) => Promise<boolean>;
 }
 
 interface StepOutcome {
@@ -149,7 +152,35 @@ interface StepOutcome {
   game?: boolean;
   /** Negative checks the step handed over to be watched alongside the next steps. */
   deferred?: Deferred[];
+  /** A restart whose log window is still running alongside the next steps: judged before the final verdict. */
+  window?: PendingWindow;
 }
+
+/**
+ * fxserver.log lags up to 5 s, so lines printed before an early-returned restart (its stop phase, the old instance, an
+ * earlier restart) can reach the file after the scenario's log epoch began. File lines count only from the new
+ * instance's own first lifecycle line on, or after the flush time has passed.
+ */
+interface EpochGate {
+  life: RegExp;
+  end: RegExp;
+  skipEnds: number;
+  ends: number;
+  open: boolean;
+  /** The gate opens by itself at this time: every older line has been flushed by then. */
+  openAt: number;
+}
+
+/** The log window of a restart that returned early, as the scenario watches it. */
+interface WindowWatch {
+  /** Step index (1-based), 0 for the restart_and_verify call that ran before the scenario. */
+  index: number;
+  pending: PendingWindow;
+  folded: boolean;
+}
+
+/** Longest time the file gate holds back lines: the fxserver.log flush (about 5 s) plus margin. */
+const GATE_MAX_MS = 8000;
 
 /**
  * A negative check that does not hold up the run. noErrors and log absent can only get worse, so they are looked at after
@@ -201,6 +232,9 @@ interface State {
   /** An input or restart step passed. Game checks before that only show the state the run started in. */
   acted: boolean;
   deferred: Deferred[];
+  /** Restart windows still running behind early restart results. */
+  windows: WindowWatch[];
+  gate: EpochGate | undefined;
 }
 
 const MAX_SEEN = 5000;
@@ -237,6 +271,7 @@ async function drainSeen(st: State): Promise<void> {
     st.bridgeDropped += r.bridgeDropped ?? 0;
     for (const e of r.events) {
       if (isAuditLine(e)) continue;
+      if (st.gate && e.via === 'fxserver.log' && !passGate(st, st.gate, e)) continue;
       st.seen.push(e);
       st.seenTotal++;
     }
@@ -266,11 +301,57 @@ function seenAfter(st: State, mark: number): HubEvent[] {
 }
 
 /** Starts a new log epoch at `cursor`: old-instance lines of a restarted resource never count against the new one. */
-function resetEpoch(st: State, cursor: Cursor): void {
+function resetEpoch(st: State, cursor: Cursor, pending?: PendingWindow): void {
   st.cursor = cursor;
   st.seen = [];
   st.seenTotal = 0;
   st.evicted = [];
+  st.gate = pending ? gateFor(st, pending) : undefined;
+}
+
+function gateFor(st: State, pw: PendingWindow): EpochGate {
+  const r = pw.resource.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return {
+    life: new RegExp(`^(?:Starting|Started|Couldn't start) resource ${r}(?![\\w-])|^Creating script environments for ${r}\\s*$`, 'i'),
+    end: new RegExp(`^(?:Started|Couldn't start) resource ${r}(?![\\w-])`, 'i'),
+    skipEnds: pw.skipFileEnds,
+    ends: 0,
+    open: pw.fileBlockStarted,
+    openAt: st.now() + GATE_MAX_MS,
+  };
+}
+
+/** True when the file line may enter the scenario's log epoch. Lines before the new instance's own first line are older. */
+function passGate(st: State, g: EpochGate, e: HubEvent): boolean {
+  if (g.open) return true;
+  if (st.now() >= g.openAt) {
+    g.open = true;
+    return true;
+  }
+  if (g.ends >= g.skipEnds && g.life.test(e.text)) {
+    g.open = true;
+    return true;
+  }
+  if (g.end.test(e.text)) g.ends++;
+  return false;
+}
+
+/** Waits for a promise for at most `ms` and gives up quietly. */
+async function raceTimeout(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([p.then(() => undefined, () => undefined), new Promise<void>((r) => (timer = setTimeout(r, Math.max(0, ms))))]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Waits until every restart window that is still running has ended, or the scenario time budget runs out. */
+async function awaitWindows(st: State): Promise<void> {
+  for (const w of st.windows) {
+    if (w.pending.result !== undefined || w.pending.error !== undefined) continue;
+    await raceTimeout(w.pending.done, remaining(st) - MIN_STEP_MS);
+  }
 }
 
 interface PlayerView {
@@ -320,6 +401,8 @@ async function restartStep(st: State, step: Extract<Step, { do: 'restart' }>): P
     ...(step.settleMs !== undefined || settleMs < wantedSettle ? { settleMs } : {}),
     ...(step.runTests !== undefined ? { runTests: step.runTests } : {}),
     ...(step.thorough !== undefined ? { thorough: step.thorough } : {}),
+    // The rest of the log window may run alongside the next steps, and is judged before the verdict.
+    ...(step.runTests !== true ? { deferWindow: true } : {}),
   };
   const release = st.ctx.devconGate?.hold() ?? (() => undefined);
   let r: RestartResult;
@@ -329,12 +412,17 @@ async function restartStep(st: State, step: Extract<Step, { do: 'restart' }>): P
     release();
   }
   // The restart's own window is judged by restart_and_verify. Later log checks start after it.
+  const pw = pendingWindowOf(r);
   try {
-    resetEpoch(st, decodeCursor(r.cursor));
+    resetEpoch(st, decodeCursor(r.cursor), pw);
   } catch {
-    resetEpoch(st, await st.hub.mark());
+    resetEpoch(st, await st.hub.mark(), pw);
   }
-  const mode = r.window ? `${r.window.mode} window, watched ${secs(r.window.watchedAfterStartMs)} after the start` : 'window unknown';
+  const mode = pw
+    ? 'start confirmed, its log window keeps running alongside the next steps and is judged before the verdict'
+    : r.window
+      ? `${r.window.mode} window, watched ${secs(r.window.watchedAfterStartMs)} after the start`
+      : 'window unknown';
   if (r.status !== 'PASS') {
     // INCOMPLETE: the restart could not prove the absence of errors, which says nothing either way about the script.
     return { status: r.status === 'TIMEOUT' ? 'TIMEOUT' : r.status === 'INCOMPLETE' ? 'ABORTED' : 'FAIL', brief: `${r.status} ${resource}: ${r.errors.length} error(s)`, detail: renderRestart(r, false), framed: true };
@@ -348,27 +436,39 @@ async function restartStep(st: State, step: Extract<Step, { do: 'restart' }>): P
     if (t.clientReported !== true) evidence.push('test');
     note = `, tests ${t.passed} passed`;
   }
-  return { status: 'PASS', brief: `${resource} started${note}, ${r.warnings.length} warning(s), ${mode}`, evidence };
+  const so = r.serverOnly === true ? ' (PASS_SERVER_ONLY: the resource has client side code and its client start was not seen)' : '';
+  return { status: 'PASS', brief: `${resource} started${so}${note}, ${r.warnings.length} warning(s), ${mode}`, evidence, ...(pw ? { window: pw } : {}) };
 }
 
 /**
  * The first step restarts the resource that restart_and_verify restarted with a PASS right before this run: use that
  * restart (its log period starts at its cursor) instead of a second one. Only when the step asks nothing more.
  */
-function reusablePrior(st: State, step: Extract<Step, { do: 'restart' }>, prior: RestartResult | undefined): StepOutcome | undefined {
+function priorCursor(st: State, step: Extract<Step, { do: 'restart' }>, prior: RestartResult | undefined): Cursor | undefined {
   if (!prior || prior.status !== 'PASS') return undefined;
   const resource = resourceOf(st, step);
   if (!resource || resource.toLowerCase() !== prior.resource.toLowerCase()) return undefined;
   if (step.runTests === true || step.thorough === true || step.settleMs !== undefined || step.timeoutMs !== undefined) return undefined;
-  let cursor: Cursor;
   try {
-    cursor = decodeCursor(prior.cursor);
+    return decodeCursor(prior.cursor);
   } catch {
     return undefined;
   }
-  resetEpoch(st, cursor);
-  const mode = prior.window ? `${prior.window.mode} window, watched ${secs(prior.window.watchedAfterStartMs)} after the start` : 'window unknown';
-  return { status: 'PASS', brief: `${resource}: reused the PASS restart of restart_and_verify just before, not restarted again (${mode})`, evidence: [] };
+}
+
+function reusablePrior(st: State, step: Extract<Step, { do: 'restart' }>, prior: RestartResult | undefined): StepOutcome | undefined {
+  const cursor = priorCursor(st, step, prior);
+  if (!prior || !cursor) return undefined;
+  const resource = resourceOf(st, step)!;
+  const pw = pendingWindowOf(prior);
+  resetEpoch(st, cursor, pw);
+  const mode = pw
+    ? 'its log window keeps running alongside the next steps and is judged before the verdict'
+    : prior.window
+      ? `${prior.window.mode} window, watched ${secs(prior.window.watchedAfterStartMs)} after the start`
+      : 'window unknown';
+  const so = prior.serverOnly === true ? ', PASS_SERVER_ONLY: the client start was not seen' : '';
+  return { status: 'PASS', brief: `${resource}: reused the PASS restart of restart_and_verify just before, not restarted again (${mode}${so})`, evidence: [], ...(pw ? { window: pw } : {}) };
 }
 
 async function snapshotStep(st: State, step: Extract<Step, { do: 'snapshot' }>): Promise<StepOutcome> {
@@ -455,7 +555,7 @@ async function waitLogStep(st: State, step: Extract<Step, { do: 'wait_log' }>): 
 
 interface FrameView {
   open: boolean;
-  where: 'open' | 'hidden' | 'not loaded' | 'never seen';
+  where: 'open' | 'hidden' | 'not loaded' | 'never seen' | 'not read';
   /** The frame is certainly closed: hidden, or not loaded after it was seen loaded earlier in this run. */
   closed: boolean;
 }
@@ -470,6 +570,8 @@ async function frameState(st: State, frame: string): Promise<FrameView> {
   for (const x of frames) st.knownFrames.add(x.name);
   const f = frames.find((x) => x.name === frame);
   if (!f) return known ? { open: false, where: 'not loaded', closed: true } : { open: false, where: 'never seen', closed: false };
+  // The page did not answer the read (a reload in between): neither open nor closed is proven.
+  if (f.unread === true) return { open: false, where: 'not read', closed: false };
   return { open: f.visible, where: f.visible ? 'open' : 'hidden', closed: !f.visible };
 }
 
@@ -973,12 +1075,21 @@ export async function runScenario(ctx: AppContext, scenario: Scenario, meta: Sce
     knownFrames: new Set(),
     acted: false,
     deferred: [],
+    windows: [],
+    gate: undefined,
   };
   try {
     st.cursor = await st.hub.mark();
   } catch {
     // Fixed text only: an error message here can carry text from the bridge or the log file.
     st.notes.push('the log position could not be marked, so log checks may be incomplete');
+  }
+  // restart_and_verify with then returned early: the rest of its log window is still running. It is judged before the
+  // verdict, and fxserver.log lines from before that restart are held back from this run's log epoch.
+  const priorPending = opts.priorRestart ? pendingWindowOf(opts.priorRestart) : undefined;
+  if (priorPending) {
+    st.windows.push({ index: 0, pending: priorPending, folded: false });
+    st.gate = gateFor(st, priorPending);
   }
   let earlyProofDropped = false;
 
@@ -1015,8 +1126,66 @@ ${d.violated.check.detail}` : ''}`,
     }
   };
 
+  // The restart before the scenario has no step report: its failure counts for the verdict through this list.
+  const extraStatuses: StepStatus[] = [];
+  // A restart window that ended is judged at once. With atEnd, one that did not end counts as not judged (budget ran out).
+  const foldWindows = (atEnd: boolean): void => {
+    for (const w of st.windows) {
+      if (w.folded) continue;
+      const res = w.pending.result;
+      const err = w.pending.error;
+      if (res === undefined && err === undefined && !atEnd) continue;
+      w.folded = true;
+      const r = w.index > 0 ? reports[w.index - 1] : undefined;
+      if (res !== undefined && res.status === 'PASS') {
+        if (r) r.brief = `${r.brief}. Its log window ended alongside the next steps without an error (${res.window.mode}, ${secs(res.window.watchedAfterStartMs)} after the start)`;
+        continue;
+      }
+      let status: 'FAIL' | 'TIMEOUT' | 'ABORTED';
+      let detail: string;
+      let framed = false;
+      if (res !== undefined) {
+        status = res.status === 'TIMEOUT' ? 'TIMEOUT' : res.status === 'INCOMPLETE' ? 'ABORTED' : 'FAIL';
+        detail = renderRestart(res, false);
+        framed = true;
+      } else if (err !== undefined) {
+        status = 'ABORTED';
+        detail = `The log window of the restart could not be completed: ${abortText(st, err)}`;
+      } else {
+        status = 'TIMEOUT';
+        detail = 'The log window of the restart did not end within the scenario time budget, so it was not judged to the end.';
+      }
+      if (!r) extraStatuses.push(status);
+      if (r) {
+        r.status = status;
+        r.brief = `the log window of this restart ended ${status}: ${res !== undefined ? `${res.errors.length} error(s) of ${res.resource}` : 'it was not judged to the end'}`;
+      }
+      failed++;
+      const mine: Failure = { index: w.index, kind: 'restart', status, detail, framed, images: [] };
+      if (!failure) failure = mine;
+      else if (status === 'FAIL' && failure.kind !== 'restart' && failure.index > w.index) {
+        // The restart came first and its window saw an error of the resource while a later step ran: name the restart.
+        // The later step keeps its own report line, and the detail says it failed too.
+        // Fixed text only: the brief of the later step can carry game text and this detail is shown as framed.
+        mine.detail = `${detail}\n\nStep ${failure.index} (${failure.kind}) ended ${failure.status} too while this window was still open, see its line. The error may come from that step's action, look at both.`;
+        mine.images = failure.images;
+        if (failure.screenshotNote !== undefined) mine.screenshotNote = failure.screenshotNote;
+        failure = mine;
+      }
+      if (opts.continueOnFail !== true) stopped = true;
+    }
+  };
+
   for (let i = 0; i < scenario.steps.length; i++) {
     const step = scenario.steps[i]!;
+    if (st.windows.length > 0 && !stopped) {
+      // A restart step starts a new log epoch and its own window: the window of the earlier restart ends first. A first
+      // step that takes over the early restart of restart_and_verify (then) does not start a new one.
+      const takesOver = i === 0 && step.do === 'restart' && priorCursor(st, step, opts.priorRestart) !== undefined;
+      const restarts = step.do === 'restart' && !takesOver;
+      if (restarts && st.windows.some((w) => !w.folded)) await awaitWindows(st);
+      foldWindows(restarts);
+    }
     if (i > 0 && !stopped && st.deferred.length > 0) {
       // Look at the deferred checks between steps, and before a restart starts a new log epoch.
       await sampleDeferred(st).catch(() => undefined);
@@ -1046,6 +1215,11 @@ ${d.violated.check.detail}` : ''}`,
     }
     reports.push({ ...base, status: out.status, ms: now() - s0, brief: out.brief });
     if (out.status === 'PASS' && out.deferred) for (const d of out.deferred) st.deferred.push({ ...d, index: i + 1 });
+    if (out.window) {
+      const known = st.windows.find((w) => w.pending === out.window);
+      if (known) known.index = i + 1;
+      else st.windows.push({ index: i + 1, pending: out.window, folded: false });
+    }
     if (out.game) gameTouched = true;
     if (out.status === 'PASS') {
       for (const ev of out.evidence ?? []) {
@@ -1076,6 +1250,8 @@ ${d.violated.check.detail}` : ''}`,
       // Fixed text only: the message can carry text from the bridge or the log file.
       drain.skipped = 'the logs could not be read';
     });
+    // The log window of an early restart ended with the drain, or the scenario budget did.
+    foldWindows(true);
     // The deferred negative checks are judged together with the drain: one last look after the whole window was watched.
     if (st.deferred.length > 0) {
       await sampleDeferred(st).catch(() => undefined);
@@ -1097,6 +1273,9 @@ ${d.violated.check.detail}` : ''}`,
     }
   } else {
     drain.skipped = 'skipped because a step failed';
+    // The restart window is judged before the verdict even then: an error in it names the restart.
+    await awaitWindows(st);
+    foldWindows(true);
   }
   // Deferred checks that did not get judged to the end (the scenario failed earlier, or the budget ran out first) cannot count as held.
   const watched: WatchedCheck[] = [];
@@ -1114,7 +1293,7 @@ ${d.violated.check.detail}` : ''}`,
     }
   }
 
-  let status: ScenarioStatus = (failure as Failure | undefined)?.kind === 'drain' ? 'FAIL' : verdict(reports.map((r) => r.status), [...proof], gameTouched);
+  let status: ScenarioStatus = (failure as Failure | undefined)?.kind === 'drain' ? 'FAIL' : verdict([...reports.map((r) => r.status), ...extraStatuses], [...proof], gameTouched);
   if (earlyProofDropped) st.notes.push('game checks that passed before any input or restart step were not counted as proof: they only show the state the run started in');
   if (st.bridgeDropped > 0) {
     st.notes.push(`bridge event buffer overflow: ${st.bridgeDropped} event(s) were lost before they were read, so log checks may have missed them. Read fxserver.log with read_server_log to cover them`);
@@ -1164,7 +1343,7 @@ async function resourceHasServerJs(ctx: AppContext, resource: string): Promise<b
   try {
     const f = await ctx.resources.find(resource);
     const info = f.primary ?? f.all[0];
-    return info ? hasServerJs(info.manifest) : true;
+    return info ? hasServerJs(await currentManifest(ctx.resources, info)) : true;
   } catch {
     return true;
   }
@@ -1177,7 +1356,8 @@ async function finalDrain(st: State, scenario: Scenario, drain: DrainInfo): Prom
   if (st.sawBridge && !fastProven(st.ctx)) await (st.deps.confirmProof ?? confirmCanary)(st.ctx).catch(() => undefined);
   // The short drain is only safe when the bridge channel was proven to carry every warning and error in this session
   // (the same rule as the short restart window). Otherwise wait for the fxserver.log flush.
-  const proven = st.sawBridge && fastProven(st.ctx);
+  // The proof must belong to the bridge that runs now (a server or mcp_bridge restart since the proof drops it).
+  const proven = st.sawBridge && fastProven(st.ctx) && (await (st.deps.proofFresh ?? fastProvenFresh)(st.ctx).catch(() => false));
   // Node writes unhandled rejections of server JS only to STDERR, which reaches fxserver.log seconds later and never
   // the bridge: a proven bridge says nothing about them (same rule as the restart window).
   const js = proven && scenario.drainMs === undefined && scenario.resource !== undefined && (await resourceHasServerJs(st.ctx, scenario.resource));
@@ -1191,15 +1371,30 @@ async function finalDrain(st: State, scenario: Scenario, drain: DrainInfo): Prom
           ? 'short drain: the bridge channel was proven in this session'
           : 'full drain: covers the fxserver.log flush because the bridge channel is not proven in this session';
   // Negative checks watched alongside the steps need the logs watched until their windows are over.
+  // The rest of the log window of a restart that returned early must be covered too.
+  let windowsDone = st.windows.every((w) => w.folded || w.pending.result !== undefined || w.pending.error !== undefined);
+  // Never left unhandled: the drain may stop early (a failed window) without awaiting it.
+  const windowsP = windowsDone
+    ? Promise.resolve()
+    : awaitWindows(st).then(
+        () => void (windowsDone = true),
+        () => void (windowsDone = true),
+      );
   const cover = Math.max(0, coverUntil(st) - st.now());
   const ms = Math.min(Math.max(wanted, cover), Math.max(0, remaining(st) - MIN_STEP_MS));
   if (cover > wanted) drain.reason = `${drain.reason}, extended to cover the window of a negative check watched alongside the steps`;
-  if (scenario.drainMs === 0 && cover === 0) drain.skipped = 'drainMs is 0';
+  if (scenario.drainMs === 0 && cover === 0 && windowsDone) drain.skipped = 'drainMs is 0';
   const t0 = st.now();
-  while (st.now() - t0 < ms) {
+  // A restart window that already ended with anything but PASS decides the verdict (FAIL, TIMEOUT or ABORTED): the
+  // rest of the drain cannot turn it into a pass, so it stops there.
+  const windowFailed = (): boolean => st.windows.some((w) => !w.folded && (w.pending.error !== undefined || (w.pending.result !== undefined && w.pending.result.status !== 'PASS')));
+  while ((st.now() - t0 < ms || !windowsDone) && !windowFailed()) {
     await st.sleep(Math.min(250, Math.max(10, ms - (st.now() - t0))));
     await drainSeen(st);
   }
+  if (windowFailed()) drain.reason = `${drain.reason}, stopped early because the log window of the restart ended without a PASS`;
+  else await windowsP;
+  if (st.now() - t0 > ms) drain.reason = `${drain.reason}, extended to cover the rest of the log window of the restart`;
   drain.watchedMs = st.now() - t0;
   const res = scenario.resource;
   const an = await analyzeWindow(st.ctx, problemView(st), res !== undefined ? { resource: res } : {});

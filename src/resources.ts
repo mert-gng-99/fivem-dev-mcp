@@ -229,6 +229,8 @@ export class ResourceIndex {
   private scannedAt = 0;
 
   private readonly rescanMinMs: number;
+  /** Manifest file stamp (path, mtime, size) per resource dir, as of the last parse. */
+  private readonly stamps = new Map<string, string>();
 
   constructor(opts: { resourcesDir: string; deepScanDepth?: number; rescanMinMs?: number }) {
     this.resourcesDir = opts.resourcesDir;
@@ -292,7 +294,10 @@ export class ResourceIndex {
       const p = path.join(dir, file);
       if (!(await exists(p))) continue;
       try {
-        return parseManifest(await fs.readFile(p, 'utf8'), kind);
+        const stamp = await this.stampOf(p);
+        const m = parseManifest(await fs.readFile(p, 'utf8'), kind);
+        if (stamp) this.stamps.set(dir, stamp);
+        return m;
       } catch (err) {
         const m = emptyManifest(kind);
         m.parseError = `read failed: ${(err as Error).message}`;
@@ -300,6 +305,41 @@ export class ResourceIndex {
       }
     }
     return null;
+  }
+
+  private async stampOf(p: string): Promise<string | undefined> {
+    try {
+      const st = await fs.stat(p);
+      return `${p}|${st.mtimeMs}|${st.size}`;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * Re-reads the manifest of one resource when its file changed since the last parse (path, mtime or size), so an edit
+   * made during this session is seen by the next restart. Updates the cached entry and returns the current summary.
+   */
+  async refreshManifest(info: ResourceInfo): Promise<ManifestSummary> {
+    let current: string | undefined;
+    for (const file of ['fxmanifest.lua', '__resource.lua']) {
+      const p = path.join(info.dir, file);
+      if (await exists(p)) {
+        current = await this.stampOf(p);
+        break;
+      }
+    }
+    if (current !== undefined && this.stamps.get(info.dir) === current) return info.manifest;
+    const fresh = await this.readManifest(info.dir);
+    if (fresh) info.manifest = fresh;
+    else {
+      // The manifest is gone: keep nothing that could look like a plain server-only resource.
+      this.stamps.delete(info.dir);
+      const m = emptyManifest('fxmanifest');
+      m.parseError = 'manifest not found on re-read';
+      info.manifest = m;
+    }
+    return info.manifest;
   }
 
   /** Every resource found, including non-loadable copies (for diagnostics). */
@@ -404,4 +444,10 @@ export class ResourceIndex {
     }
     return { absPath, line: target, context, resource: res.name, exists: true };
   }
+}
+
+/** The current manifest of a resource: re-read when its file changed. Falls back to the cached summary for stand-in indexes. */
+export async function currentManifest(index: Pick<ResourceIndex, 'refreshManifest'> | undefined, info: ResourceInfo): Promise<ManifestSummary> {
+  if (typeof index?.refreshManifest !== 'function') return info.manifest;
+  return index.refreshManifest(info);
 }

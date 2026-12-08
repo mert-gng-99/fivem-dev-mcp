@@ -279,3 +279,69 @@ describe('compareParity', () => {
     expect(gapKey(fileErr())).toBe(gapKey(bridgeErr()));
   });
 });
+
+describe('RestartWatch tentative fast window (canary proof not confirmed yet)', () => {
+  const fastEnd = 1000 + FAST_QUIET_MS;
+  const started = (over: Partial<WatchConfig> = {}): RestartWatch => {
+    const w = watch({ fast: true, tentative: true, ...over });
+    w.feed([life('Starting resource myres'), life('Started resource myres')], 1000);
+    return w;
+  };
+
+  it('asks for the proof where the fast rule would stop, and a proof exactly then gives the fast stop', () => {
+    const w = started();
+    expect(w.check(fastEnd - 1, idle)).toEqual({});
+    expect(w.check(fastEnd, idle)).toEqual({ checkProof: true });
+    w.confirmFast();
+    expect(w.check(fastEnd, idle)).toEqual({ stop: 'quiet' });
+    expect(w.windowParams(true).mode).toBe('fast');
+    expect(w.downgraded).toBe(false);
+  });
+
+  it('no proof at the fast end downgrades to the full window, counted from the start signal, nothing cut short', () => {
+    const w = started();
+    expect(w.check(fastEnd, idle)).toEqual({ checkProof: true });
+    w.downgrade();
+    expect(w.downgraded).toBe(true);
+    expect(w.windowParams(true).mode).toBe('full');
+    expect(w.check(fastEnd, idle)).toEqual({});
+    expect(w.check(1000 + 6000 - 1, idle)).toEqual({});
+    expect(w.check(1000 + 6000, idle)).toEqual({ stop: 'quiet' });
+  });
+
+  it('after the downgrade a line that came earlier in the window moves the full deadline (lastExtendAt is tracked in fast mode)', () => {
+    const w = started();
+    w.feed([bridgeLine('loaded config')], 1000 + 3500);
+    expect(w.check(fastEnd, idle)).toEqual({});
+    expect(w.check(1000 + 3500 + FAST_QUIET_MS, idle)).toEqual({ checkProof: true });
+    w.downgrade();
+    expect(w.check(1000 + 6000, idle)).toEqual({});
+    expect(w.check(1000 + 3500 + 6000, idle)).toEqual({ stop: 'quiet' });
+  });
+
+  it('a tentative window that has no live bridge is a full window and never asks for the proof', () => {
+    const w = started();
+    expect(w.check(fastEnd, { ...idle, bridgeLive: false })).toEqual({});
+  });
+
+  it('the cap of the fast window asks for the proof too', () => {
+    const w = started();
+    w.feed([bridgeLine('chatter')], 1000 + 3900);
+    w.feed([bridgeLine('chatter')], 1000 + 5900);
+    expect(w.check(1000 + 6000, idle)).toEqual({ checkProof: true });
+  });
+
+  it('nextDeadline gives the nearest moment a stop could turn true', () => {
+    const w = started();
+    expect(w.nextDeadline(1000, true)).toBe(fastEnd);
+    w.feed([bridgeLine('x')], 3000);
+    expect(w.nextDeadline(3000, true)).toBe(3000 + FAST_QUIET_MS);
+    expect(w.nextDeadline(5000, true)).toBe(1000 + 6000);
+    // A line fed in the last interval before the old deadline extends the window.
+    const w2 = started();
+    w2.feed([bridgeLine('late line')], fastEnd - 10);
+    w2.confirmFast();
+    expect(w2.check(fastEnd, idle)).toEqual({});
+    expect(w2.check(fastEnd - 10 + FAST_QUIET_MS, idle)).toEqual({ stop: 'quiet' });
+  });
+});

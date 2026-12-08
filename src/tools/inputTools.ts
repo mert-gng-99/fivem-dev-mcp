@@ -11,16 +11,16 @@ import { defineTool, json, ok, sanitizeDeep, untrustedBlock } from './common.js'
 import { requireDevStrict } from './gameTools.js';
 
 const resourceName = z.string().regex(/^[\w.-]{1,64}$/, 'resource name: letters, digits, _ . -');
-const player = z.number().int().min(1).optional().describe('Server id. Optional when exactly one player is online');
+const player = z.number().int().min(1).optional().describe('Server id, optional with one player online');
 
 /** The verification options every input tool shares. */
 export const verifyShape = {
-  settleMs: z.number().int().min(0).max(15000).optional().describe('How long to watch the logs after the action. Default 2000 when the bridge event channel answers and the resource has no server JS, else 6000. Max 15000'),
-  expect: z.string().min(1).max(200).optional().describe('Text that should show up in the logs after the action (case-insensitive substring). Result is NO_MATCH when it does not'),
-  expectRegex: z.boolean().optional().describe('Treat expect as a regex (linear-time engine, no back references)'),
-  resource: resourceName.optional().describe('Resource under test: its errors go in "errors", the rest in "otherErrors". Without it every error is in "errors"'),
-  screenshot: z.boolean().optional().describe('Take a screenshot after the action: the game image and the UI image (NUI pages) when the NUI debugger is on. Default false'),
-  diffPlayer: z.boolean().optional().describe('Read the player state (accounts, items, job, status) before and after with the framework adapter and report the difference. Default false'),
+  settleMs: z.number().int().min(0).max(15000).optional().describe('Log watch ms after the action. Default 700 when the bridge ring and the client log are live and the call has no expect, diffPlayer or screenshot, else 2000 with the bridge channel and no server JS, else 6000. Max 15000'),
+  expect: z.string().min(1).max(200).optional().describe('Log text that must appear after the action (case-insensitive), else NO_MATCH'),
+  expectRegex: z.boolean().optional().describe('expect is a regex'),
+  resource: resourceName.optional().describe('Resource under test, its errors go in "errors"'),
+  screenshot: z.boolean().optional().describe('Screenshot after the action. Default false'),
+  diffPlayer: z.boolean().optional().describe('Report the player state change. Default false'),
 };
 
 export type VerifyArgs = {
@@ -60,16 +60,15 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Press a key in game',
       description:
-        'Presses or holds a game key the way a player would (E to open a menu, ENTER, ESC, arrows, or a RegisterKeyMapping command such as +playerTarget), ' +
-        'then reports which path delivered it and every server and F8 error that appeared after the press, with file:line and code context. ' +
+        'Presses or holds a game key like a player (E, ENTER, ESC, arrows, or a RegisterKeyMapping command such as +playerTarget), ' +
+        'then reports the path that delivered it and every server and F8 error after the press, with file:line and code context. ' +
         'Give exactly one of key, control (raw GTA control ids, 1 to 4) or command. ' +
-        'Paths with via "auto": a command goes through the bridge; otherwise the bridge is asked whether the game has NUI focus: with focus the key goes into the page through the NUI debugger, without it the key\'s GTA controls are set on the client for holdMs. ' +
-        'Limits of the background paths: scripts that read raw keyboard input do not see injected controls, and the game may ignore controls while it is minimized. ' +
-        'If the page path certainly could not deliver, the control path is tried; a press that was or may have been delivered (timeout) is never repeated. ' +
+        'With via "auto" a command goes through the bridge. Otherwise the key goes into the page through the NUI debugger when the game has NUI focus, else its GTA controls are set on the client for holdMs. ' +
+        'Scripts that read raw keyboard input do not see injected controls. A press that was or may have been delivered is never repeated. ' +
         OS_NOTE +
         'The OS path never sends Alt, Windows keys, F4, F12, Shift or Ctrl alone, Ctrl+Shift or Ctrl+Esc. ' +
-        'The result shows the bridge "seen" table (justPressed etc.). Needs mcp_bridge_dev, no untrusted player online and a player in game. ' +
-        'With resource, a key that the resource binds with RegisterKeyMapping gives RESULT INCOMPLETE and names the command to press instead, because injected controls never reach a key mapping. ' +
+        'Needs mcp_bridge_dev, no untrusted player online and a player in game. ' +
+        'With resource, a key bound by RegisterKeyMapping gives RESULT INCOMPLETE and names the command to press instead. ' +
         'Use nui_click for buttons and nui_type for text fields.',
       input: z.object({
         key: z.enum(KEY_NAMES).optional().describe('E F G H X Z B ENTER BACKSPACE ESC TAB SPACE LSHIFT LCTRL UP DOWN LEFT RIGHT 1..9 F1 F2 F3 F5..F11 MOUSE1 MOUSE2'),
@@ -110,10 +109,10 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Read the open NUI pages',
       description:
-        'Reads the open NUI pages so you do not click blind: which resource frames are visible, which frame and element hold focus, the game\'s own NUI focus flag and pause menu flag, ' +
-        'and optionally the elements that match a selector or text, with their boxes in screenshot pixels (from the newest screenshot, UI image first, or imageWidth and imageHeight) and whether they are on top at their center. ' +
-        'Hidden frames are only named under hiddenFrames unless allFrames is true. nuiFocused is the game\'s flag and tells whether a panel still takes the mouse and keys; a frame counts as focused only while it is visible and nuiFocused is true. ' +
-        'Pixel sizes come from the newest screenshot in this MCP process: a new process (for example scripts/call.mjs run again) has none, so take the screenshot in the same session or pass imageWidth and imageHeight. ' +
+        'Reads the open NUI pages: visible resource frames, the focused frame and element, the game NUI focus and pause menu flags, ' +
+        'and optionally the elements that match a selector or text, with their boxes in screenshot pixels and whether they are on top at their center. ' +
+        'Hidden frames are only named under hiddenFrames unless allFrames is true. A frame counts as focused only while it is visible and nuiFocused is true. ' +
+        'Pixel sizes come from the newest screenshot in this MCP process (a new process has none): take the screenshot in the same session or pass imageWidth and imageHeight. ' +
         'Uses the FiveM NUI debugger on 127.0.0.1 (run nui_devtools in the F8 console once; port ' +
         String(ctx.config.nuiDevtoolsPort ?? 13172) +
         '). It only reads. ' +
@@ -126,7 +125,7 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
         limit: z.number().int().min(1).max(50).optional().describe('Max matches per frame. Default 20'),
         imageWidth: z.number().int().min(1).max(10000).optional(),
         imageHeight: z.number().int().min(1).max(10000).optional(),
-        imageLayer: z.enum(['ui', 'game']).optional().describe('Which screenshot the pixels come from when no imageWidth and imageHeight are given. Default: the newest one, which is the UI image after a screenshot of both layers'),
+        imageLayer: z.enum(['ui', 'game']).optional().describe('Screenshot the pixels come from. Default: the newest'),
         allFrames: z.boolean().optional().describe('Also list hidden frames in full. Default false: hidden frames are only named under hiddenFrames'),
         player,
       }),
@@ -147,13 +146,13 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Click a NUI element',
       description:
-        'Clicks a NUI element, found by CSS selector or visible text inside a resource frame, or at a pixel read from a screenshot (x, y in screenshot pixels, with imageWidth and imageHeight, default the size of the newest image; imageLayer "game" uses the scene image. imageLayer "ui" or "game" is required when the newest screenshot returned a game image and a UI image of different sizes). ' +
-        'via "auto" uses the NUI debugger (real mouse events into the page, after a hit test: if another frame or element covers the target the click is refused with NUI_COVERED). ' +
+        'Clicks a NUI element found by CSS selector or visible text inside a resource frame, or at a screenshot pixel (x, y, with imageWidth and imageHeight, default the size of the newest image). ' +
+        'via "auto" uses the NUI debugger (real mouse events after a hit test: a covered target is refused with NUI_COVERED). ' +
         'via "dom" calls element.click() (the page sees an untrusted click). ' +
-        'When the debugger is closed the call fails and says so (the user types nui_devtools in the F8 console once). ' +
-        'via "os" sends a real mouse click at x,y (no selector or text: it cannot look at the page) and needs NUI focus in the game. The first OS call in an MCP process starts the input helper, which takes a few seconds. ' +
+        'With the debugger closed the call fails and says so (the user types nui_devtools in the F8 console once). ' +
+        'via "os" sends a real mouse click at x,y (no selector or text) and needs NUI focus in the game. ' +
         OS_NOTE +
-        'Then reports errors after the click, UI changes (frames opened, closed, focus moved) and optionally a player diff and a screenshot (game and UI layers). ' +
+        'Then reports errors after the click and UI changes (frames opened, closed, focus moved), optionally a player diff and a screenshot. ' +
         PAGE_TEXT_NOTE,
       input: z.object({
         frame: resourceName.optional().describe('Resource frame to search in (or the frame expected at x,y)'),
@@ -164,7 +163,7 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
         y: z.number().int().min(0).max(20000).optional(),
         imageWidth: z.number().int().min(1).max(10000).optional(),
         imageHeight: z.number().int().min(1).max(10000).optional(),
-        imageLayer: z.enum(['ui', 'game']).optional().describe('Which screenshot the pixels come from when no imageWidth and imageHeight are given. Default: the newest one, which is the UI image after a screenshot of both layers'),
+        imageLayer: z.enum(['ui', 'game']).optional().describe('Screenshot the pixels come from. Default: the newest'),
         button: z.enum(['left', 'right']).optional(),
         double: z.boolean().optional(),
         via: z.enum(['auto', 'cdp', 'dom', 'os']).optional().describe('Default auto (the NUI debugger, background)'),
@@ -206,12 +205,12 @@ export function registerInputTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Type into a NUI text field',
       description:
-        'Types text into a NUI input field: the focused one, or one found by selector or label (placeholder, aria-label, label or name), optionally clearing it first and pressing Enter after. ' +
-        'via "auto" uses the NUI debugger (Input.insertText into the page). ' +
-        'Text that starts with "/" is checked like a console command (a chat box runs it as one): quit, connect, bind, exec, set, nui_devtools and the like are refused. ' +
-        'via "os" types real characters (max 200 printable characters, needs NUI focus). ' +
+        'Types text into a NUI input field: the focused one, or one found by selector or label, optionally clearing it first and pressing Enter after. ' +
+        'via "auto" uses the NUI debugger (Input.insertText). ' +
+        'Text that starts with "/" is checked like a console command: quit, connect, bind, exec, set, nui_devtools and the like are refused. ' +
+        'via "os" types real characters (max 200, needs NUI focus). ' +
         OS_NOTE +
-        'After typing it reads the field back (length and first 200 characters, untrusted) and notes FIELD_UNCHANGED when the text did not land. ' +
+        'It reads the field back (length and first 200 characters, untrusted) and notes FIELD_UNCHANGED when the text did not land. ' +
         PAGE_TEXT_NOTE,
       input: z.object({
         text: z.string().min(1).max(500).describe('No line breaks: use submit for Enter'),

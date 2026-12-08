@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { BridgeClient } from '../src/bridge.js';
+import { BridgeError } from '../src/errors.js';
 import { canaryId, isCanary, newCanaryNonce } from '../src/canary.js';
 import type { AppContext } from '../src/context.js';
 import { EventHub } from '../src/events.js';
@@ -106,18 +107,130 @@ describe('canary lines', () => {
 });
 
 describe('canary proof', () => {
-  it('proves the channels once both copies of every line arrived at least 8 s after printing', async () => {
+  it('proves the channels as soon as all four lines are on both copies, not only after 8 s', async () => {
     const n = await sent();
     expect(sessionOf(ctx).canary.status).toBe('sent');
-    const early = await confirmCanary(ctx);
-    expect(early.state).toBe('waiting');
-    expect(sessionOf(ctx).canaryProven).toBe(false);
-    later(9000);
-    const c = await confirmCanary(ctx);
-    expect(c.state).toBe('proven');
-    expect(c.detail).toMatch(/4 canary lines/);
+    const early = await confirmCanary(ctx, sessionOf(ctx).canary.sentAt! + 1000);
+    expect(early.state).toBe('proven');
+    expect(early.detail).toMatch(/4 canary lines/);
     expect(sessionOf(ctx).canaryProven).toBe(true);
     expect(n).toMatch(/^[0-9a-f]{16}$/);
+  });
+
+  it('three of four lines on both channels is waiting before and after 8 s until the give-up time, never a gap', async () => {
+    printOnCall = (nn) => {
+      for (const l of lines(nn)) if (l.id !== 'warn-1') {
+        push(l.text, l.level);
+        appendFileSync(log, `[script:mcp_bridge] ${l.text}\n`);
+      }
+    };
+    await sent();
+    expect((await confirmCanary(ctx, sessionOf(ctx).canary.sentAt! + 1000)).state).toBe('waiting');
+    later(9000);
+    expect((await confirmCanary(ctx)).state).toBe('waiting');
+    expect(sessionOf(ctx).bridgeGap).toBeUndefined();
+    expect(sessionOf(ctx).canaryProven).toBe(false);
+  });
+
+  it('a line the file has and the bridge lacks is waiting at 2 s, and a gap only after 8 s and a later bridge read', async () => {
+    printOnCall = (nn) => {
+      for (const l of lines(nn)) {
+        if (l.id !== 'error-2') push(l.text, l.level);
+        appendFileSync(log, `[script:mcp_bridge] ${l.text}\n`);
+      }
+    };
+    await sent();
+    const at = sessionOf(ctx).canary.sentAt!;
+    const early = await confirmCanary(ctx, at + 2000);
+    expect(early.state).toBe('waiting');
+    expect(sessionOf(ctx).bridgeGap).toBeUndefined();
+    // At 8 s the bridge is read again once more than a second after the file showed the line.
+    const t = Date.now();
+    const gap = await confirmCanary(ctx, at + 8500);
+    expect(gap.state).toBe('gap');
+    expect(Date.now() - t).toBeGreaterThanOrEqual(900);
+    expect(sessionOf(ctx).bridgeGap).toMatch(/error-2/);
+  });
+
+  it('the bridge line arriving within the recheck second saves the proof from a false gap', async () => {
+    printOnCall = (nn) => {
+      for (const l of lines(nn)) {
+        if (l.id !== 'error-2') push(l.text, l.level);
+        appendFileSync(log, `[script:mcp_bridge] ${l.text}\n`);
+      }
+      // The bridge copy shows up late.
+      setTimeout(() => push(lines(nn).find((l) => l.id === 'error-2')!.text, 'error'), 400);
+    };
+    await sent();
+    const c = await confirmCanary(ctx, sessionOf(ctx).canary.sentAt! + 8500);
+    expect(c.state).toBe('proven');
+    expect(sessionOf(ctx).bridgeGap).toBeUndefined();
+  });
+
+  it('a partial last line without a newline is not counted', async () => {
+    printOnCall = (nn) => {
+      const ls = lines(nn);
+      for (const l of ls) push(l.text, l.level);
+      ls.forEach((l, i) => appendFileSync(log, `[script:mcp_bridge] ${l.text}${i === ls.length - 1 ? '' : '\n'}`));
+    };
+    await sent();
+    const at = sessionOf(ctx).canary.sentAt!;
+    expect((await confirmCanary(ctx, at + 1000)).state).toBe('waiting');
+    appendFileSync(log, '\n');
+    expect((await confirmCanary(ctx, at + 1500)).state).toBe('proven');
+  });
+
+  it('a log file that was rotated between the mark and the read gives waiting', async () => {
+    printOnCall = undefined;
+    await sent();
+    renameSync(log, join(dir, 'fxserver_old.log'));
+    writeFileSync(log, '');
+    printAll(sessionOf(ctx).canary.nonce!);
+    const c = await confirmCanary(ctx, sessionOf(ctx).canary.sentAt! + 1000);
+    expect(c.state).toBe('waiting');
+    expect(sessionOf(ctx).canaryProven).toBe(false);
+  });
+
+  it('the poller proves the canary by itself, stands still while a watch runs and reads the bridge once per tick', async () => {
+    printOnCall = undefined;
+    let eventCalls = 0;
+    const real = ctx.bridge.events.bind(ctx.bridge);
+    (ctx.bridge as unknown as { events: typeof real }).events = (...a) => {
+      eventCalls++;
+      return real(...a);
+    };
+    await sent();
+    sessionOf(ctx).watching = 1;
+    printAll(sessionOf(ctx).canary.nonce!);
+    eventCalls = 0;
+    await new Promise((r) => setTimeout(r, 1700));
+    expect(sessionOf(ctx).canaryProven).toBe(false);
+    expect(eventCalls).toBe(0);
+    sessionOf(ctx).watching = 0;
+    await sessionOf(ctx).canaryPoll;
+    expect(sessionOf(ctx).canaryProven).toBe(true);
+    expect(eventCalls).toBe(1);
+  }, 15_000);
+
+  it('rate_limited is terminal until retryAfter: no second request, no gap', async () => {
+    let calls = 0;
+    (ctx.bridge as unknown as { canary: () => Promise<never> }).canary = async () => {
+      calls++;
+      throw new BridgeError('REMOTE', 'rate limited', { remoteCode: 'rate_limited', httpStatus: 429, details: { retryAfterSec: 10 } });
+    };
+    startCanary(ctx);
+    await sessionOf(ctx).canaryTask;
+    expect(sessionOf(ctx).canary.status).toBe('rate_limited');
+    startCanary(ctx);
+    await sessionOf(ctx).canaryTask;
+    expect(calls).toBe(1);
+    expect((await confirmCanary(ctx)).state).toBe('none');
+    expect(sessionOf(ctx).bridgeGap).toBeUndefined();
+    // After retryAfter a new request is allowed.
+    sessionOf(ctx).canary.retryAfterAt = Date.now() - 1;
+    startCanary(ctx);
+    await sessionOf(ctx).canaryTask;
+    expect(calls).toBe(2);
   });
 
   it('is sent once per session', async () => {

@@ -134,6 +134,17 @@ export function resetBridgeDenied(): void {
   bridgeDenied.clear();
 }
 
+/**
+ * After an RCON reply timed out, the server most likely dropped the command under its own limit (5 quick commands, then
+ * 1 every 5 s, shared by every RCON client: other MCP processes and txAdmin count too). For this long the RCON channel is
+ * treated as busy, so a caller that can avoid the wait (restart_and_verify) sends its next command through the bridge.
+ */
+export const RCON_SUSPECT_MS = 10_000;
+const rconSuspectUntil = new WeakMap<object, number>();
+function rconSuspect(ctx: AppContext): boolean {
+  return (rconSuspectUntil.get(ctx.rcon as object) ?? 0) > Date.now();
+}
+
 /** Runs one console command. Throws an Error whose message covers both channels when neither works. */
 export async function runConsole(ctx: AppContext, command: string, captureMs = 500, avoidRconWait = false): Promise<ConsoleResult> {
   let rconErr: unknown;
@@ -142,12 +153,19 @@ export async function runConsole(ctx: AppContext, command: string, captureMs = 5
   // and the next restart spent 9 s in the queue. When RCON would have to wait, the bridge runs the command at once.
   // The server must allow the bridge resource to run the command (ace command.<verb>). Live, it did not ("Access denied
   // for command ensure"), and the start never came: then RCON is used and the bridge is not asked again.
-  if (avoidRconWait && ctx.config.bridgeToken && !bridgeDenied.has(verb) && (ctx.rcon as { readyNow?: () => boolean }).readyNow?.() === false) {
+  const suspect = rconSuspect(ctx);
+  if (avoidRconWait && ctx.config.bridgeToken && !bridgeDenied.has(verb) && (suspect || (ctx.rcon as { readyNow?: () => boolean }).readyNow?.() === false)) {
     try {
       const r = await ctx.bridge.command({ command, captureMs });
       const output = r.output.join('\n');
       if (!ACCESS_DENIED.test(output)) {
-        return { via: 'bridge', output, fallbackReason: 'RCON was rate limited (5 quick commands, then 1 every 5 s), the bridge ran it without waiting' };
+        return {
+          via: 'bridge',
+          output,
+          fallbackReason: suspect
+            ? 'an RCON reply timed out moments ago (the server limit of 5 quick commands is shared by every RCON client), the bridge ran it without waiting'
+            : 'RCON was rate limited (5 quick commands, then 1 every 5 s), the bridge ran it without waiting',
+        };
       }
       bridgeDenied.add(verb);
     } catch (e) {
@@ -164,6 +182,7 @@ export async function runConsole(ctx: AppContext, command: string, captureMs = 5
   try {
     return { via: 'rcon', output: await ctx.rcon.send(command, verb === 'refresh' ? { timeoutMs: SLOW_RCON_MS } : {}) };
   } catch (e) {
+    if (e instanceof RconError && e.code === 'TIMEOUT') rconSuspectUntil.set(ctx.rcon as object, Date.now() + RCON_SUSPECT_MS);
     if (!rconUnusable(e)) throw e;
     const sideEffect = tokenizeConsole(command).some((t) => SIDE_EFFECT.has(t[0] ?? ''));
     if (e instanceof RconError && e.code === 'TIMEOUT' && sideEffect) {

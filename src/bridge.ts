@@ -10,6 +10,8 @@ import type {
   BridgeCommandResponse,
   BridgeEvent,
   BridgeEventsResponse,
+  BridgeFlushMarkRequest,
+  BridgeFlushMarkResponse,
   BridgeExecRequest,
   BridgeExecResponse,
   BridgeInputRequest,
@@ -282,7 +284,14 @@ export class BridgeClient {
 
   /** POST /canary: the bridge prints its fixed, marked canary lines (see canary.ts). Dev gate and token apply. */
   canary(req: BridgeCanaryRequest): Promise<BridgeCanaryResponse> {
-    return this.request<BridgeCanaryResponse>('POST', '/canary', req, this.timeoutMs);
+    // No wait and retry on a 429: a rate limited canary is a final answer (it carries its own retryAfterSec).
+    return this.request<BridgeCanaryResponse>('POST', '/canary', req, this.timeoutMs, false);
+  }
+
+  /** POST /flushmark: a fixed mark line to stdout and to the node stderr stream (see flushMark.ts). Dev gate and token apply. */
+  flushMark(req: BridgeFlushMarkRequest): Promise<BridgeFlushMarkResponse> {
+    // Like the canary, a rate limited mark is a final answer: the restart falls back to the fixed rule.
+    return this.request<BridgeFlushMarkResponse>('POST', '/flushmark', req, this.timeoutMs, false);
   }
 
   command(req: BridgeCommandRequest): Promise<BridgeCommandResponse> {
@@ -316,12 +325,13 @@ export class BridgeClient {
     route: string,
     body: unknown,
     timeoutMs: number,
+    retry429 = true,
   ): Promise<T> {
     const token = this.token;
     if (token === undefined) throw new BridgeError('NOT_CONFIGURED', 'MCP_BRIDGE_TOKEN not set');
 
     let raw = await this.send(method, route, body, timeoutMs, token);
-    if (raw.status === 429) {
+    if (raw.status === 429 && retry429) {
       // A "too_many_failures" lock lasts a minute: waiting a few seconds would not help.
       const reply = parseJson(raw.text);
       if (!(isRecord(reply) && reply.error === 'too_many_failures')) {

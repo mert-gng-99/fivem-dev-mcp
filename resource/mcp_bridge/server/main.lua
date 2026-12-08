@@ -85,6 +85,16 @@ end
 
 local ring = {}      -- seq -> event
 local nextSeq = 1
+
+-- Random id of this start of the bridge. /ping reports it so the MCP server can tell that the bridge restarted (its
+-- event ring then starts again at 1) and drop any proof it holds for the old run. Not a secret and not an auth value.
+local bootId
+do
+    math.randomseed((os.time() * 1000 + (GetGameTimer and GetGameTimer() or 0)) % 2147483647)
+    local t = {}
+    for i = 1, 16 do t[i] = ('%x'):format(math.random(0, 15)) end
+    bootId = table.concat(t)
+end
 local oldestSeq = 1
 
 local function pushEvent(kind, channel, resource, level, text)
@@ -581,7 +591,8 @@ H.GET['/ping'] = function(ctx)
     if st.locked then security.lockReason = st.reason end
     ctx.ok({
         bridge = 'mcp_bridge', version = 2, serverTime = nowMs(), players = listPlayers(), security = security,
-        features = { 'input', 'player', 'world', 'canary' },
+        features = { 'input', 'player', 'world', 'canary', 'bootid', 'flushmark' },
+        bootId = bootId, eventSeq = nextSeq,
         framework = McpFramework.detect(),
     })
 end
@@ -1112,6 +1123,40 @@ H.POST['/command'] = function(ctx, body)
         captures[sinkId] = nil
         ctx.ok({ output = sink })
     end)
+end
+
+-- flush mark -----------------------------------------------------------------
+-- The server JS flush barrier of restart_and_verify (see src/flushMark.ts). Node writes its unhandled promise rejections
+-- to STDERR, which reaches fxserver.log up to 5 s late. The MCP server asks for one mark: a fixed line printed to stdout here
+-- and a fixed line written to the node STDERR stream by server/flush.js. When both are in the log, the STDERR lines written
+-- before the mark are in it too. Only a 16 character lower case hex nonce comes from the caller, the text is fixed. Token and
+-- dev gate checks run first, and the route is rate limited. Without server/flush.js running, stderr is false in the reply.
+
+local FLUSH_WINDOW_S = 60
+local FLUSH_MAX_PER_WINDOW = 12
+local flushStamps = {}
+local FLUSH_NONCE_PATTERN = '^' .. ('[0-9a-f]'):rep(16) .. '$'
+
+H.POST['/flushmark'] = function(ctx, body)
+    if not requireDev(ctx, false) then return end
+    local nonce = body.nonce
+    if type(nonce) ~= 'string' or not nonce:match(FLUSH_NONCE_PATTERN) then
+        return ctx.fail('bad_request', 'nonce must be 16 lower case hex characters')
+    end
+    local now = os.time()
+    local kept = {}
+    for _, t in ipairs(flushStamps) do
+        if now - t < FLUSH_WINDOW_S then kept[#kept + 1] = t end
+    end
+    flushStamps = kept
+    if #flushStamps >= FLUSH_MAX_PER_WINDOW then
+        return ctx.fail('rate_limited', 'flush marks are limited to ' .. FLUSH_MAX_PER_WINDOW .. ' per minute', nil,
+            { retryAfterSec = math.max(1, FLUSH_WINDOW_S - (now - flushStamps[1])) })
+    end
+    flushStamps[#flushStamps + 1] = now
+    print(('MCP-FLUSH %s stdout (printed by the MCP server flush check, not a real log line)'):format(nonce))
+    local ok, wrote = pcall(function() return exports[RES]:flushMark(nonce) end)
+    ctx.ok({ printed = 1, stderr = ok and wrote == true })
 end
 
 -- canary --------------------------------------------------------------------

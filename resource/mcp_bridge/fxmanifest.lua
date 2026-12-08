@@ -14,7 +14,8 @@ server_scripts {
     'server/frameworks/qbx.lua',
     'server/frameworks/esx.lua',
     'server/frameworks/ox.lua',
-    'server/main.lua'
+    'server/main.lua',
+    'server/flush.js'
 }
 client_scripts {
     'client/main.lua',

@@ -6,6 +6,8 @@ import type { HubEvent } from './events.js';
 import { currentTool, recordVerdict } from './lateErrors.js';
 import { analyzeWindow, concerns, hasServerJs, relatedResources } from './restart.js';
 import { QuietRule } from './quietRule.js';
+import { currentManifest } from './resources.js';
+import { clearProbe, withNuiScope } from './nuiSession.js';
 import type { WindowAnalysis } from './restart.js';
 import { diffPlayerState, parsePlayerState } from './playerState.js';
 import type { PlayerDiff, PlayerState } from './playerState.js';
@@ -37,6 +39,11 @@ export interface ActionReport {
    * RegisterKeyMapping, sent as controls). Without an expect match or a visible reaction the result cannot be OK.
    */
   unverified?: string;
+  /**
+   * The bridge writes an audit line ("input control ...", "world teleport ...") into its ring for this action. When the
+   * short settle is used, not seeing that line in the window means the ring is not proven live, so the full settle runs.
+   */
+  auditExpected?: boolean;
 }
 
 /** One NUI frame as seen before or after the action. */
@@ -46,6 +53,8 @@ export interface UiFrame {
   focused: boolean;
   /** Hash of the frame's on-screen text, when it could be read. */
   textHash?: number;
+  /** The page did not answer (for example it reloaded during the read): visible and focused are unknown. */
+  unread?: true;
 }
 
 export interface VerifyOptions {
@@ -91,6 +100,9 @@ const EXPECT_GRACE_MS = 300;
 const EARLY_ERROR_GRACE_MS = 500;
 const QUIET_MS = 500;
 const SETTLE_CAP_MS = 15000;
+/** Settle of a plain action when the bridge ring and the client log both answer (the full rule is 2000). */
+export const SHORT_SETTLE_MS = 700;
+const SHORT_POLL_MS = 100;
 const MAX_EVENTS = 20000;
 
 /** The bridge logs every accepted input itself ("input control 38,46,51 100ms player 1", "world teleport player 1"): that line is not a reaction. */
@@ -104,12 +116,19 @@ export function diffUi(before: UiFrame[], after: UiFrame[]): string[] {
   const a = new Map(after.map((f) => [f.name, f]));
   for (const [name, f] of a) {
     const was = b.get(name);
+    // A page that did not answer on either side has no known state: no opened or closed claim for it.
+    // It is not listed as a change: a change would count as a reaction to the action.
+    if (f.unread === true || was?.unread === true) continue;
     if (f.visible && !was?.visible) out.push(`opened: ${name}`);
     else if (!f.visible && was?.visible) out.push(`closed: ${name}`);
     // A menu that redraws its items (a sub menu) stays visible: only its text tells the change.
     else if (f.visible && was?.visible && f.textHash !== undefined && was.textHash !== undefined && f.textHash !== was.textHash) out.push(`content changed: ${name}`);
   }
   for (const [name, f] of b) if (f.visible && !a.has(name)) out.push(`closed: ${name}`);
+  if (before.some((f) => f.unread === true) || after.some((f) => f.unread === true)) {
+    // Focus of an unread page is unknown: comparing it would invent a focus move.
+    return out;
+  }
   const fb = before.find((f) => f.focused)?.name;
   const fa = after.find((f) => f.focused)?.name;
   if (fb !== fa) out.push(`focus moved: ${fb ?? '(none)'} -> ${fa ?? '(none)'}`);
@@ -127,8 +146,8 @@ async function defaultScreenshot(ctx: AppContext, o: { player?: number }): Promi
 }
 
 async function defaultNuiFocus(ctx: AppContext, player: number | undefined): Promise<boolean | undefined> {
-  const { probeBridge } = await import('./inputBridge.js');
-  const p = await probeBridge(ctx, player);
+  const { probeAndStash } = await import('./inputBridge.js');
+  const p = await probeAndStash(ctx, player);
   return p.ok && typeof p.probe.nuiFocused === 'boolean' ? p.probe.nuiFocused : undefined;
 }
 
@@ -164,56 +183,72 @@ async function readState(ctx: AppContext, player: number | undefined): Promise<P
   return parsePlayerState(r.data);
 }
 
-export async function runVerified(
-  ctx: AppContext,
-  opts: VerifyOptions,
-  action: () => Promise<ActionReport>,
-  deps: VerifyDeps = {},
-): Promise<VerifyOutcome> {
-  const notes: string[] = [];
-  const poll = deps.pollMs ?? POLL_MS;
-  const matcher = opts.expect !== undefined ? compileLogPattern(opts.expect, opts.expectRegex ?? false) : undefined;
-  const summary = deps.frameSummary ?? defaultFrameSummary;
+/**
+ * One verified action. The whole call shares one NUI debugger session (the before look, the action and the after look),
+ * which is closed when the call ends.
+ */
+export function runVerified(ctx: AppContext, opts: VerifyOptions, action: () => Promise<ActionReport>, deps: VerifyDeps = {}): Promise<VerifyOutcome> {
+  return withNuiScope(() => runVerifiedIn(ctx, opts, action, deps));
+}
 
-  // (a) player state before
-  let beforeState: PlayerState | undefined;
-  if (opts.diffPlayer) {
-    try {
-      beforeState = await readState(ctx, opts.player);
-    } catch (e) {
-      notes.push(`diffPlayer: could not read the player state before the action: ${(e as Error).message}`);
-    }
-  }
-  // (b) NUI frames and the game's NUI focus flag before
-  const focusOf = deps.nuiFocus ?? defaultNuiFocus;
-  const focusBefore = await focusOf(ctx, opts.player).catch(() => undefined);
-  let uiBefore: UiFrame[] | undefined;
+/** The resource under test: which lines extend the settle timer, and whether it has server JS. */
+async function planResource(ctx: AppContext, res: string | undefined): Promise<{ quietRule: QuietRule | undefined; serverJs: boolean }> {
+  if (res === undefined) return { quietRule: undefined, serverJs: false };
+  let related: Set<string> | undefined;
+  let serverJs = false;
   try {
-    uiBefore = await summary(ctx);
+    const f = await ctx.resources.find(res);
+    const info = f.primary ?? f.all[0];
+    if (info) {
+      const manifest = await currentManifest(ctx.resources, info);
+      related = await relatedResources(ctx, res, manifest);
+      serverJs = hasServerJs(manifest);
+    }
   } catch {
-    // NUI debugger not reachable: no UI diff, nothing to note unless it was needed
+    related = undefined;
   }
   // The settle timer is extended only by lines of the resource under test, warnings or errors of no resource and errors
   // of related resources. Without a resource every line counts, as before.
-  let quietRule: QuietRule | undefined;
+  return { quietRule: new QuietRule((e) => concerns(e, res), related), serverJs };
+}
+
+async function runVerifiedIn(
+  ctx: AppContext,
+  opts: VerifyOptions,
+  action: () => Promise<ActionReport>,
+  deps: VerifyDeps,
+): Promise<VerifyOutcome> {
+  const notes: string[] = [];
+  const matcher = opts.expect !== undefined ? compileLogPattern(opts.expect, opts.expectRegex ?? false) : undefined;
+  const summary = deps.frameSummary ?? defaultFrameSummary;
+  const focusOf = deps.nuiFocus ?? defaultNuiFocus;
+  clearProbe();
+
+  // (a) player state, (b) NUI frames and the game's NUI focus flag, and the resource plan before the action. They are
+  // independent reads, so they run together.
+  const [beforeState, focusBefore, uiBefore, resourcePlan] = await Promise.all([
+    opts.diffPlayer
+      ? readState(ctx, opts.player).catch((e: unknown) => {
+          notes.push(`diffPlayer: could not read the player state before the action: ${(e as Error).message}`);
+          return undefined;
+        })
+      : Promise.resolve(undefined),
+    focusOf(ctx, opts.player).catch(() => undefined),
+    // NUI debugger not reachable: no UI diff, nothing to note unless it was needed
+    summary(ctx).catch(() => undefined),
+    planResource(ctx, opts.resource),
+  ]);
+  const quietRule = resourcePlan.quietRule;
   // Node writes unhandled rejections of server JS only to STDERR, which reaches fxserver.log about 5 s late and never
   // the bridge, so a resource with server JS gets the full settle time even with a live bridge.
-  let serverJs = false;
-  if (opts.resource !== undefined) {
-    const res = opts.resource;
-    let related: Set<string> | undefined;
-    try {
-      const f = await ctx.resources.find(res);
-      const info = f.primary ?? f.all[0];
-      if (info) {
-        related = await relatedResources(ctx, res, info.manifest);
-        serverJs = hasServerJs(info.manifest);
-      }
-    } catch {
-      related = undefined;
-    }
-    quietRule = new QuietRule((e) => concerns(e, res), related);
-  }
+  const serverJs = resourcePlan.serverJs;
+  // The short settle needs a plain action: with expect, diffPlayer or a screenshot the caller waits for a result, and
+  // the answer must not be read before a slow handler has had its time.
+  const shortAllowed = opts.settleMs === undefined && matcher === undefined && opts.diffPlayer !== true && opts.screenshot !== true && !serverJs;
+  let poll = deps.pollMs ?? POLL_MS;
+  let settleRule: 'full' | 'short' = 'full';
+  let auditSeen = false;
+  let auditMissing = false;
   // (c) mark
   let cursor: Cursor = await ctx.hub.mark();
   // (d) action
@@ -237,7 +272,22 @@ export async function runVerified(
     for (;;) {
       const r = await ctx.hub.read(cursor, { limit: 1000, bridgeConsole: 'include', dedupServer: false });
       cursor = r.cursor;
-      if (settle === undefined) settle = Math.min(r.channels.bridge && !serverJs ? 2000 : 6000, SETTLE_CAP_MS);
+      if (settle === undefined) {
+        if (shortAllowed && r.channels.bridge && r.channels.client !== 'none') {
+          // The bridge ring (about 0.1 s lag) and the client log both answer: lines of a failing handler show up within
+          // a fraction of a second, so the fixed 2 s is not needed. Later errors reach the late ledger.
+          settle = SHORT_SETTLE_MS;
+          settleRule = 'short';
+          if (deps.pollMs === undefined) poll = SHORT_POLL_MS;
+        } else settle = Math.min(r.channels.bridge && !serverJs ? 2000 : 6000, SETTLE_CAP_MS);
+      } else if (settleRule === 'short' && (!r.channels.bridge || r.channels.client === 'none')) {
+        // A live channel dropped out after the first read: the short rule no longer holds, use the full one.
+        settleRule = 'full';
+        settle = Math.min(r.channels.bridge ? 2000 : 6000, SETTLE_CAP_MS);
+        if (deps.pollMs === undefined) poll = POLL_MS;
+        notes.push('a live log channel stopped answering during the short settle, so the full settle was used');
+      }
+      if (r.events.some(isAuditLine)) auditSeen = true;
       settleAsked = settle;
       sawBridge ||= r.channels.bridge;
       bridgeDropped += r.bridgeDropped ?? 0;
@@ -273,6 +323,15 @@ export async function runVerified(
         break;
       }
       if (now >= t0 + settle && now - lastNew >= QUIET_MS) {
+        if (settleRule === 'short' && report.auditExpected === true && !auditSeen) {
+          // The bridge writes a line for this action. Not seeing it means the ring is not proven live: use the full wait.
+          settleRule = 'full';
+          auditMissing = true;
+          settle = 2000;
+          settleAsked = settle;
+          poll = deps.pollMs ?? POLL_MS;
+          continue;
+        }
         endedBy = 'settle';
         break;
       }
@@ -282,36 +341,36 @@ export async function runVerified(
     settleUsed = Date.now() - t0;
   }
 
-  // (f) errors after the action
-  const analysis: WindowAnalysis = report.delivered
-    ? await analyzeWindow(ctx, collected, opts.resource !== undefined ? { resource: opts.resource } : {})
-    : { errors: [], warnings: [], unrelated: [], omitted: { errors: 0, warnings: 0 }, totals: { errors: 0, warnings: 0, unrelated: 0, unrelatedErrors: 0 } };
-
-  // (g) after state and UI
-  let playerDiff: PlayerDiff | undefined;
-  if (report.delivered && opts.diffPlayer && beforeState) {
-    try {
-      playerDiff = diffPlayerState(beforeState, await readState(ctx, opts.player ?? beforeState.source));
-    } catch (e) {
-      notes.push(`diffPlayer: could not read the player state after the action: ${(e as Error).message}`);
-    }
-  }
-  let uiChanges: string[] = [];
-  if (report.delivered && uiBefore) {
-    try {
-      uiChanges = diffUi(uiBefore, await summary(ctx));
-    } catch {
-      notes.push('the NUI frames could not be read after the action');
-    }
-  }
-  // The game's flag is the real answer to "does a page take the mouse and keys". A frame keeps DOM focus after its
-  // panel hides, so the frame diff alone can miss a close.
-  let focusAfter: boolean | undefined;
-  if (report.delivered && focusBefore !== undefined) {
-    focusAfter = await focusOf(ctx, opts.player ?? beforeState?.source).catch(() => undefined);
-    if (focusAfter !== undefined && focusAfter !== focusBefore) {
-      uiChanges.push(focusAfter ? 'game NUI focus taken (a page now gets the mouse and keys)' : 'game NUI focus released (no page gets the mouse and keys)');
-    }
+  // (f) errors after the action and (g) the after look. Independent reads, so they run together.
+  const emptyAnalysis: WindowAnalysis = { errors: [], warnings: [], unrelated: [], omitted: { errors: 0, warnings: 0 }, totals: { errors: 0, warnings: 0, unrelated: 0, unrelatedErrors: 0 } };
+  const afterPlayer = opts.player ?? beforeState?.source;
+  const [analysis, playerDiff, uiDiff, focusAfter] = await Promise.all([
+    report.delivered ? analyzeWindow(ctx, collected, opts.resource !== undefined ? { resource: opts.resource } : {}) : Promise.resolve(emptyAnalysis),
+    (async (): Promise<PlayerDiff | undefined> => {
+      if (!report.delivered || !opts.diffPlayer || !beforeState) return undefined;
+      try {
+        return diffPlayerState(beforeState, await readState(ctx, opts.player ?? beforeState.source));
+      } catch (e) {
+        notes.push(`diffPlayer: could not read the player state after the action: ${(e as Error).message}`);
+        return undefined;
+      }
+    })(),
+    (async (): Promise<string[]> => {
+      if (!report.delivered || !uiBefore) return [];
+      try {
+        return diffUi(uiBefore, await summary(ctx));
+      } catch {
+        notes.push('the NUI frames could not be read after the action');
+        return [];
+      }
+    })(),
+    // The game's flag is the real answer to "does a page take the mouse and keys". A frame keeps DOM focus after its
+    // panel hides, so the frame diff alone can miss a close.
+    report.delivered && focusBefore !== undefined ? focusOf(ctx, afterPlayer).catch(() => undefined) : Promise.resolve(undefined),
+  ]);
+  const uiChanges: string[] = uiDiff;
+  if (focusAfter !== undefined && focusAfter !== focusBefore) {
+    uiChanges.push(focusAfter ? 'game NUI focus taken (a page now gets the mouse and keys)' : 'game NUI focus released (no page gets the mouse and keys)');
   }
 
   // (h) screenshot
@@ -345,6 +404,17 @@ export async function runVerified(
   const quiet = report.delivered && collected.length === 0 && uiChanges.length === 0 && (!playerDiff || playerDiff.empty);
   if (quiet && report.hintIfQuiet) notes.push(report.hintIfQuiet);
   if (report.delivered && !sawBridge && settleUsed > 0) notes.push('the bridge event channel did not answer: only server and F8 logs were checked');
+  if (report.delivered && settleRule === 'short') {
+    notes.push(`short settle (${SHORT_SETTLE_MS} ms): the bridge ring and the client log both answer, so a failing handler shows up within about 0.1 s. A handler that fails later is not in this result: it shows under LATE ERRORS at the top of the next verifying call. Pass settleMs to wait longer`);
+  }
+  // The window ended before the full settle time: an expect match ends it early too. A handler that fails later is
+  // not in this result, so an OK says so in its head line and the late ledger shows the error on the next call.
+  const expectCut = report.delivered && endedBy === 'expect' && settleUsed < settleAsked;
+  if (expectCut) {
+    notes.push(`the window ended ${EXPECT_GRACE_MS} ms after the expect line (${settleUsed} of ${settleAsked} ms watched): a handler that fails later is not in this result. It shows under LATE ERRORS at the top of the next verifying call. To watch the whole window, call again without expect and with settleMs`);
+  }
+  const shortWindow = report.delivered && status === 'OK' && (settleRule === 'short' || expectCut);
+  if (report.delivered && auditMissing) notes.push('the bridge ring did not show the audit line of this action in the short window, so the full 2000 ms settle was used');
   if (bridgeDropped > 0) {
     notes.push(`bridge event buffer overflow: ${bridgeDropped} event(s) were lost before they were read, so errors in them were not seen. Read fxserver.log with read_server_log to cover them`);
   }
@@ -367,8 +437,8 @@ export async function runVerified(
 
   // ---- render
   const fallback = report.fallbackFrom ? ` (fallback from ${report.fallbackFrom}${report.fallbackReason ? `: ${report.fallbackReason}` : ''})` : '';
-  const lines: string[] = [`RESULT ${status} via ${report.via}${fallback}`];
-  lines.push(json({ ...report.details, via: report.via, delivered: report.delivered, waitedMs: settleUsed, ...(report.delivered ? { settleMs: settleAsked, endedBy } : {}), ...(report.delivered && quietRule ? { settleTimerIgnoredLines: quietRule.counts.ignored } : {}) }));
+  const lines: string[] = [`RESULT ${status} via ${report.via}${fallback}${shortWindow ? ` (short window ${settleUsed} ms, later errors show under LATE ERRORS)` : ''}`];
+  lines.push(json({ ...report.details, via: report.via, delivered: report.delivered, waitedMs: settleUsed, ...(report.delivered ? { settleMs: settleAsked, endedBy } : {}), ...(settleRule === 'short' ? { settleRule: 'short' } : expectCut ? { settleRule: 'expect' } : {}), ...(report.delivered && quietRule ? { settleTimerIgnoredLines: quietRule.counts.ignored } : {}) }));
   if (report.playerData !== undefined) {
     lines.push('Numbers below come from the player\'s game or a NUI page: untrusted.');
     lines.push(untrustedBlock('input result', json(sanitizeDeep(report.playerData, 500)), 600));

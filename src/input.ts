@@ -12,7 +12,7 @@
 import { guardCommand } from './console.js';
 import type { AppContext } from './context.js';
 import { BridgeError, FivemMcpError } from './errors.js';
-import { bridgeHasInput, OS_INPUT_HOWTO, OUTDATED_TEXT, probeBridge, requireOs } from './inputBridge.js';
+import { bridgeHasInput, OS_INPUT_HOWTO, OUTDATED_TEXT, probeBeforeAction, requireOs } from './inputBridge.js';
 import type { KeyDef, ModifierName } from './keys.js';
 import { keyDef, MODIFIERS, NUI_KEYS, refuseShortcut } from './keys.js';
 import type { KeyMapping } from './keyMappings.js';
@@ -368,7 +368,7 @@ export async function pressKey(ctx: AppContext, a: PressArgs): Promise<ActionRep
   else {
     first = 'control';
     if (bridgeHasInput(ping)) {
-      const probe = await probeBridge(ctx, a.player);
+      const probe = await probeBeforeAction(ctx, a.player);
       if (!probe.ok) notes.push(`the bridge probe failed (${probe.error}): assuming the game has no NUI focus`);
       else if (probe.probe.nuiFocused && p.keyName !== undefined && NUI_KEYS.has(p.keyName)) {
         if (await nuiReachable(ctx)) {
@@ -426,6 +426,8 @@ export async function pressKey(ctx: AppContext, a: PressArgs): Promise<ActionRep
   if (fallbackReason) report.fallbackReason = fallbackReason;
   if (res.playerData !== undefined) report.playerData = res.playerData;
   if (res.hintIfQuiet) report.hintIfQuiet = res.hintIfQuiet;
+  // The bridge writes an input line into its ring for these two paths: seeing it proves the ring is read.
+  if (res.delivered && (used === 'control' || used === 'command')) report.auditExpected = true;
   // A key the resource binds with RegisterKeyMapping never reaches its command through injected controls.
   if (res.delivered && used === 'control' && p.keyName !== undefined && a.resource !== undefined) {
     const maps = await keyMappingsOf(ctx, a.resource, p.keyName);

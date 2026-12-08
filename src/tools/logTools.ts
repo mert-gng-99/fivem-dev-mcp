@@ -113,6 +113,11 @@ export interface WaitLogOptions {
   cursor?: Cursor;
   /** Which hub to read. Default ctx.hub. run_scenario passes one of its own so twin matching of the foreground stays whole. */
   hub?: Pick<EventHub, 'mark' | 'read'>;
+  /**
+   * Also match prints of resources straight from the bridge ring instead of waiting for the fxserver.log flush (about 2 s
+   * faster). Lines of the bridge itself never match. Off by default, the wait_for_log tool turns it on.
+   */
+  ringLines?: boolean;
 }
 
 /** The wait_for_log tool without its formatting: polls until a line matches `pattern` or the timeout passes. */
@@ -120,6 +125,7 @@ export async function waitForLogAction(ctx: AppContext, o: WaitLogOptions): Prom
   const re = compileLogPattern(o.pattern, o.regex ?? false);
   const sources = o.sources ?? (['server', 'client', 'bridge'] as LogSource[]);
   const hub = o.hub ?? ctx.hub;
+  const ring = o.ringLines === true && sources.includes('server');
   let cursor: Cursor = o.cursor ?? (await hub.mark());
   const deadline = Date.now() + o.timeoutMs;
   let last: HubReadResult | undefined;
@@ -129,6 +135,7 @@ export async function waitForLogAction(ctx: AppContext, o: WaitLogOptions): Prom
       limit: 1000,
       // Bridge console lines arrive instantly; the file copy is the authoritative one when both exist.
       bridgeConsole: sources.includes('server') ? 'auto' : 'exclude',
+      ...(ring ? { ringConsole: ctx.config.bridgeResourceName } : {}),
       ...(o.resource ? { resource: o.resource } : {}),
       ...(o.minLevel ? { minLevel: o.minLevel } : {}),
     });
@@ -138,7 +145,7 @@ export async function waitForLogAction(ctx: AppContext, o: WaitLogOptions): Prom
     // Deadline first: a flooding log keeps hasMore true on every read.
     if (Date.now() >= deadline) break;
     if (last.hasMore) continue;
-    await sleep(400);
+    await sleep(ring ? 250 : 400);
   }
   return { hits: [], last, cursor };
 }
@@ -208,7 +215,7 @@ export function registerLogTools(server: McpServer, ctx: AppContext): void {
       description:
         'Blocks until a line matching `pattern` appears in the chosen sources, or the timeout. Use after triggering something ' +
         '(a command, an in-game action) to catch its output. Without since_cursor it only sees lines that arrive after the call. ' +
-        'Server file lines lag up to ~5 s, so use timeoutMs >= 8000 for source "server".' + UNTRUSTED_WARNING,
+        'Prints of resources also match as soon as the bridge sees them, the fxserver.log copy lags up to ~5 s, so use timeoutMs >= 8000 for source "server".' + UNTRUSTED_WARNING,
       input: z.object({
         pattern: z
           .string()
@@ -231,6 +238,7 @@ export function registerLogTools(server: McpServer, ctx: AppContext): void {
         ...(a.resource ? { resource: a.resource } : {}),
         ...(a.min_level ? { minLevel: a.min_level } : {}),
         timeoutMs: a.timeoutMs ?? 15000,
+        ringLines: true,
         ...(a.since_cursor ? { cursor: parseCursor(a.since_cursor) } : {}),
       });
       const last = w.last;

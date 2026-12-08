@@ -60,6 +60,10 @@ It does not try to protect against someone who already has the token, the RCON p
 - `restart_and_verify` does not trust a "Started resource" line that only appears in `fxserver.log`: the bridge has
   to confirm it.
 - Log cursors are signed, so a forged cursor cannot point the tools at another file.
+- `/flushmark` (the server JS flush barrier) is a dev route that passes the same token, dev mode and dev lock checks. It
+  takes only a 16 character lower case hex nonce, writes fixed lines with it to stdout and to the node STDERR stream, runs
+  no text of the caller and is limited to 12 per minute. The barrier is off unless a local validation record exists for
+  the exact FXServer build and log file.
 - `/input` is a dev route behind `mcp_bridge_dev`, the dev lock and the trusted player rule. The MCP server also
   refuses every input tool unless the bridge answers, dev mode is on, the dev lock is off, remote players are not
   allowed, no untrusted player is online and a player is in game.
@@ -77,7 +81,7 @@ It does not try to protect against someone who already has the token, the RCON p
   deleted when the bridge stops. Replies are cut to a fixed shape and shown as untrusted data. Option
   labels and other page or client text never go into the tool's own lines, only into the untrusted block. The
   teleport method and skip reason are cut to fixed words on the server, and a client cannot add its own. A teleport
-  counts as arrived only when a second read half a second later is still within 2 m, and the client stops its ground
+  counts as arrived only when a second read after the player has stopped (at most half a second later) is still within 2 m, and the client stops its ground
   search before the server gives up (24 s against 30 s).
 - Client events are not a trust boundary. A cheat tool on a player's own machine can fire the bridge's client events
   and move or aim that same player, as it could with its own natives. The server side does not trust the client: a

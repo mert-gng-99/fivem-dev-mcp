@@ -9,6 +9,9 @@ import { stitchContinuations } from './logParse.js';
 import type { Issue } from './restart.js';
 import { concerns } from './concerns.js';
 import { canaryId, CANARY_CONFIRM_MS, CANARY_GIVE_UP_MS, CANARY_LINES, newCanaryNonce } from './canary.js';
+import { BridgeError } from './errors.js';
+import { dropProof, gapRecorded, loadProof, recordGap, saveProof } from './proofCache.js';
+import type { BridgePingResponse } from './types.js';
 import { compareParity, endMarkerRe, gapKey, MIN_PARITY_EVIDENCE } from './restartWatch.js';
 import type { Cursor, FileCursor } from './types.js';
 
@@ -104,12 +107,33 @@ export const MAX_DEFERRED_CHECK_MS = 60_000;
 
 /** The active proof of the bridge channel (canary lines). */
 export interface CanaryState {
-  /** idle: not sent yet. sent: printed, waiting for the flush. proven / failed: confirmed or not. unsupported: the bridge has no canary route. */
-  status: 'idle' | 'sending' | 'sent' | 'proven' | 'failed' | 'unsupported';
+  /**
+   * idle: not sent yet. sent: printed, waiting for the flush. proven / failed: confirmed or not. unsupported: the bridge
+   * has no canary route. rate_limited: the bridge refused to print (10 s gap, 30 per hour): terminal until retryAfterAt.
+   */
+  status: 'idle' | 'sending' | 'sent' | 'proven' | 'failed' | 'unsupported' | 'rate_limited';
   nonce?: string;
   mark?: Cursor;
   sentAt?: number;
   detail?: string;
+  /** rate_limited: the earliest time (ms) a new canary may be asked for. */
+  retryAfterAt?: number;
+  /** The bridge boot id at the time the canary was sent (absent for an old bridge). */
+  bootId?: string;
+  /** Incremental reading state of the canary comparison. */
+  scan?: CanaryScan;
+}
+
+/** What the canary comparison has read so far: it continues from these cursors, so a poll tick reads only new lines. */
+interface CanaryScan {
+  file: Cursor;
+  bridge: Cursor;
+  onFile: Map<string, HubEvent>;
+  onBridge: Map<string, HubEvent>;
+  /** When the file first showed each canary line (ms). A gap needs a bridge read at least 1 s after this. */
+  fileSeenAt: Map<string, number>;
+  /** The bridge lost events while the canary was being read: the proof cannot be completed. */
+  bridgeLost: boolean;
 }
 
 export interface Session {
@@ -117,8 +141,19 @@ export interface Session {
   canary: CanaryState;
   /** The canary lines reached the bridge channel and fxserver.log. Counts as proof only while no gap was seen (bridgeGap). */
   canaryProven: boolean;
+  /** The canary proof came from the proof cache file of another MCP process, not from a canary of this one. */
+  proofFromCache: boolean;
   /** The background send of the canary, kept so tests can wait for it. */
   canaryTask: Promise<void> | undefined;
+  /** The background poll that confirms the canary, kept so tests can wait for it. */
+  canaryPoll: Promise<void> | undefined;
+  /** A comparison that is running right now: concurrent callers share it. */
+  confirming: Promise<CanaryCheck> | undefined;
+  /** Restart watches running right now. The canary poll stands still while one runs (the watch confirms by itself). */
+  watching: number;
+  /** The bridge boot id and event counter that were current when a proof (canary or parity) was last confirmed. */
+  proofBootId: string | undefined;
+  proofSeq: number | undefined;
   /** Set once a warning or error reached fxserver.log without reaching the bridge channel. Sticky for the session. */
   bridgeGap: string | undefined;
   /**
@@ -155,7 +190,7 @@ export function fastProven(ctx: AppContext): boolean {
 export function sessionOf(ctx: AppContext): Session {
   let s = sessions.get(ctx);
   if (!s) {
-    s = { restarts: 0, canary: { status: 'idle' }, canaryProven: false, canaryTask: undefined, bridgeGap: undefined, parityMatched: 0, parityKeys: new Set(), proven: false, pending: undefined, fileBlocks: new Map(), watches: new Map(), entries: [], hub: undefined };
+    s = { restarts: 0, canary: { status: 'idle' }, canaryProven: false, proofFromCache: false, canaryTask: undefined, canaryPoll: undefined, confirming: undefined, watching: 0, proofBootId: undefined, proofSeq: undefined, bridgeGap: undefined, parityMatched: 0, parityKeys: new Set(), proven: false, pending: undefined, fileBlocks: new Map(), watches: new Map(), entries: [], hub: undefined };
     sessions.set(ctx, s);
   }
   return s;
@@ -509,23 +544,44 @@ export function noteGap(ctx: AppContext, detail: string): void {
   s.bridgeGap = detail;
   s.proven = false;
   s.canaryProven = false;
+  s.proofFromCache = false;
+  // A gap record for this bridge boot, not a delete: a process that confirms an older canary later must not write the
+  // proof back for the next process.
+  recordGap(ctx, s.proofBootId ?? s.canary.bootId);
 }
 
 /**
- * First restart of a session: ask the bridge to print its canary lines. Runs in the background and never throws, the
- * verdict does not wait for it. The result is read by confirmCanary() at least CANARY_CONFIRM_MS later.
+ * Asks the bridge to print its canary lines. Called from the status tool and at the very start of restart_and_verify
+ * and run_scenario, never from other tools. Runs in the background and never throws: nothing waits for it. The result
+ * is read by confirmCanary(), which the canary poll and the restart watch call. A canary the bridge refused with
+ * rate_limited is terminal until its retryAfter time: it is not asked for again before that.
  */
 export function startCanary(ctx: AppContext, now = Date.now()): void {
   const s = sessionOf(ctx);
   if (s.bridgeGap || !ctx.config.bridgeToken) return;
-  if (s.canary.status !== 'idle' && s.canary.status !== 'unsupported') return;
+  const st = s.canary.status;
+  if (st === 'rate_limited') {
+    if (Date.now() < (s.canary.retryAfterAt ?? 0)) return;
+  } else if (st !== 'idle' && st !== 'unsupported') return;
   const nonce = newCanaryNonce(ctx.config.bridgeResourceName);
   s.canary = { status: 'sending', nonce };
   s.canaryTask = (async () => {
     try {
-      const mark = await ownHub(ctx, s).mark();
+      const [mark, ping] = await Promise.all([ownHub(ctx, s).mark(), Promise.resolve().then(() => ctx.bridge.ping()).catch(() => undefined)]);
       if (mark.bridge === undefined) {
         s.canary = { status: 'idle', detail: 'the bridge event channel did not answer' };
+        return;
+      }
+      // A proof that another MCP process made for this bridge boot and this log file is reused: no canary is printed
+      // (the bridge allows 30 per hour). The deferred self-check of the restarts still runs and a gap deletes the file.
+      const cached = loadProof(ctx, ping);
+      if (cached.record) {
+        const ageS = Math.round((Date.now() - cached.record.provenAt) / 1000);
+        s.canary = { status: 'proven', detail: `proof reused from another MCP process (confirmed ${ageS} s ago for this bridge boot, canary lines seen on both channels then)`, bootId: cached.record.bootId };
+        s.canaryProven = true;
+        s.proofFromCache = true;
+        s.proofBootId = cached.record.bootId;
+        s.proofSeq = ping?.eventSeq ?? cached.record.eventSeq;
         return;
       }
       const r = await ctx.bridge.canary({ nonce });
@@ -533,13 +589,58 @@ export function startCanary(ctx: AppContext, now = Date.now()): void {
         s.canary = { status: 'failed', nonce, detail: `the bridge printed ${r.printed} canary line(s), expected ${CANARY_LINES.length}` };
         return;
       }
-      s.canary = { status: 'sent', nonce, mark, sentAt: Math.max(now, Date.now() - 1) };
+      s.canary = { status: 'sent', nonce, mark, sentAt: Math.max(now, Date.now() - 1), ...(ping?.bootId !== undefined ? { bootId: ping.bootId } : {}) };
+      s.canaryPoll = pollCanary(ctx, s);
     } catch (e) {
       const msg = (e as Error).message ?? String(e);
+      if (e instanceof BridgeError && e.remoteCode === 'rate_limited') {
+        const d = e.details as { retryAfterSec?: unknown } | undefined;
+        const known = typeof d?.retryAfterSec === 'number' && d.retryAfterSec > 0;
+        const sec = known ? (d!.retryAfterSec as number) : 10;
+        // Only the canary route sends retryAfterSec. A 429 without it is the general request limit or a lock of the bridge.
+        const why = known ? `canary rate limited, retry after ${sec} s` : 'HTTP 429 without a canary limit: the general bridge request limit or a lock after failed requests, rate limited, tried again after 10 s';
+        s.canary = { status: 'rate_limited', detail: `the bridge refused to print canary lines (${why})`, retryAfterAt: Date.now() + sec * 1000 };
+        return;
+      }
       // An older bridge copy has no such route: no proof, the other gates stay as they are.
       s.canary = { status: /not_found|no route/i.test(msg) ? 'unsupported' : 'idle', detail: msg.slice(0, 200) };
     }
   })();
+}
+
+const CANARY_POLL_MS = 750;
+/** A gap needs a bridge read at least this long after the file first showed the line. */
+const GAP_RECHECK_MS = 1000;
+
+function napUnref(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+/**
+ * Confirms the canary by itself while no restart watch runs, so the proof lands as soon as the lines are flushed to
+ * fxserver.log and not at a fixed 8 s. It shares the session hub, reads only what is new and stops at the first
+ * verdict or after CANARY_GIVE_UP_MS.
+ */
+async function pollCanary(ctx: AppContext, s: Session): Promise<void> {
+  try {
+    for (;;) {
+      await napUnref(CANARY_POLL_MS);
+      const c = s.canary;
+      if (c.status !== 'sent' || c.sentAt === undefined) return;
+      if (s.watching > 0) {
+        if (Date.now() - c.sentAt > CANARY_GIVE_UP_MS + 5000) return;
+        continue;
+      }
+      const r = await confirmCanary(ctx);
+      if (r.state !== 'waiting') return;
+      if (Date.now() - c.sentAt > CANARY_GIVE_UP_MS + 5000) return;
+    }
+  } catch {
+    // Best effort: the next confirmCanary() call looks again.
+  }
 }
 
 export interface CanaryCheck {
@@ -548,61 +649,218 @@ export interface CanaryCheck {
 }
 
 /**
- * Looks for each canary line on the bridge channel and in fxserver.log, both with the same key and level. Waits for the
- * file flush (CANARY_CONFIRM_MS). A canary the file has but the bridge never delivered is a real gap: fast mode stays off.
+ * Looks for each canary line on the bridge channel and in fxserver.log, both with the same key and level. Proven as soon
+ * as all four lines are on both channels. Everything else before CANARY_CONFIRM_MS is waiting. After it, a line the
+ * file has but the bridge lacks is a real gap (fast mode stays off), but only after a bridge read at least one second
+ * after the file first showed the line. Concurrent callers share one comparison.
  */
-export async function confirmCanary(ctx: AppContext, now = Date.now()): Promise<CanaryCheck> {
+export function confirmCanary(ctx: AppContext, now = Date.now()): Promise<CanaryCheck> {
   const s = sessionOf(ctx);
+  if (s.confirming) return s.confirming;
+  const p = confirmCanaryOnce(ctx, s, now).finally(() => {
+    if (s.confirming === p) s.confirming = undefined;
+  });
+  s.confirming = p;
+  return p;
+}
+
+async function confirmCanaryOnce(ctx: AppContext, s: Session, now: number): Promise<CanaryCheck> {
   await s.canaryTask?.catch(() => undefined);
   const c = s.canary;
   if (c.status === 'proven') return { state: 'proven', detail: c.detail ?? 'canary lines were seen on both channels' };
   if (c.status !== 'sent' || !c.mark || !c.nonce || c.sentAt === undefined) return { state: 'none', detail: c.detail ?? `canary ${c.status}` };
-  if (now - c.sentAt < CANARY_CONFIRM_MS) return { state: 'waiting', detail: `the canary lines were printed ${((now - c.sentAt) / 1000).toFixed(1)} s ago, the file flush is not due yet` };
+  const nonce = c.nonce;
+  const sentAt = c.sentAt;
+  const elapsed = now - sentAt;
   try {
     const hub = ownHub(ctx, s);
-    const file = await drain(hub, c.mark, { sources: ['server'], bridgeConsole: 'exclude', dedupServer: false, keepCanary: true }, MAX_PARITY_PAGES);
-    const bridge = await drain(hub, c.mark, { sources: ['bridge'], bridgeConsole: 'include', dedupServer: false, keepCanary: true }, MAX_PARITY_PAGES);
-    if (!file.channels?.server || !bridge.channels?.bridge || file.truncated || bridge.truncated || bridge.dropped > 0) {
-      return { state: 'waiting', detail: 'the logs could not be compared completely yet' };
-    }
-    const mine = (list: HubEvent[], via: string): Map<string, HubEvent> => {
-      const m = new Map<string, HubEvent>();
-      for (const e of list) {
-        if (e.via !== via) continue;
-        const id = canaryId(e, c.nonce!);
-        if (id) m.set(id, e);
+    const scan: CanaryScan = (c.scan ??= { file: c.mark, bridge: c.mark, onFile: new Map(), onBridge: new Map(), fileSeenAt: new Map(), bridgeLost: false });
+    const waiting = (detail: string): CanaryCheck => ({ state: 'waiting', detail });
+    // The file first, then the bridge: a line the file has is also on the bridge unless the bridge never delivered it.
+    const file = await drain(hub, scan.file, { sources: ['server'], bridgeConsole: 'exclude', dedupServer: false, keepCanary: true }, MAX_PARITY_PAGES);
+    if (!file.channels?.server || file.truncated) return waiting('the logs could not be compared completely yet');
+    // A rotated log file between the mark and now: the lines may sit in another file, so nothing is concluded from it.
+    const m = c.mark.server;
+    const cur = file.cursor.server;
+    if (m && cur && (cur.id !== m.id || cur.path !== m.path)) return waiting('fxserver.log was rotated since the canary was printed, so the comparison waits');
+    scan.file = file.cursor;
+    const readAt = Date.now();
+    for (const e of file.events) {
+      if (e.via !== 'fxserver.log') continue;
+      const id = canaryId(e, nonce);
+      if (id && !scan.onFile.has(id)) {
+        scan.onFile.set(id, e);
+        scan.fileSeenAt.set(id, readAt);
       }
-      return m;
+    }
+    const readBridge = async (): Promise<boolean> => {
+      const b = await drain(hub, scan.bridge, { sources: ['bridge'], bridgeConsole: 'include', dedupServer: false, keepCanary: true }, MAX_PARITY_PAGES);
+      if (!b.channels?.bridge || b.truncated) return false;
+      if (b.dropped > 0) scan.bridgeLost = true;
+      scan.bridge = b.cursor;
+      for (const e of b.events) {
+        if (e.via !== 'bridge') continue;
+        const id = canaryId(e, nonce);
+        if (id && !scan.onBridge.has(id)) scan.onBridge.set(id, e);
+      }
+      return true;
     };
-    const onBridge = mine(bridge.events, 'bridge');
-    const onFile = mine(file.events, 'fxserver.log');
-    const bad: string[] = [];
-    let gapOnly = false;
-    for (const want of CANARY_LINES) {
-      const b = onBridge.get(want.id);
-      const f = onFile.get(want.id);
-      const bOk = b !== undefined && b.level === want.level;
-      const fOk = f !== undefined && f.level === want.level && gapKey(f) === gapKey(b ?? f);
-      if (bOk && fOk) continue;
-      if (!bOk && f !== undefined) gapOnly = true;
-      bad.push(`${want.id}: bridge ${b ? b.level : 'missing'}, file ${f ? f.level : 'missing'}`);
+    if (!(await readBridge())) return waiting('the logs could not be compared completely yet');
+    if (scan.bridgeLost) return waiting('the bridge lost events while the canary was read, so the logs cannot be compared completely');
+    const evaluate = (): { bad: string[]; gapIds: string[] } => {
+      const bad: string[] = [];
+      const gapIds: string[] = [];
+      for (const want of CANARY_LINES) {
+        const b = scan.onBridge.get(want.id);
+        const f = scan.onFile.get(want.id);
+        const bOk = b !== undefined && b.level === want.level;
+        const fOk = f !== undefined && f.level === want.level && gapKey(f) === gapKey(b ?? f);
+        if (bOk && fOk) continue;
+        if (!bOk && f !== undefined) gapIds.push(want.id);
+        bad.push(`${want.id}: bridge ${b ? b.level : 'missing'}, file ${f ? f.level : 'missing'}`);
+      }
+      return { bad, gapIds };
+    };
+    let ev = evaluate();
+    if (ev.bad.length === 0) return await markProven(ctx, s, c);
+    if (elapsed < CANARY_CONFIRM_MS) return waiting(`the canary lines were printed ${(elapsed / 1000).toFixed(1)} s ago, ${CANARY_LINES.length - ev.bad.length} of ${CANARY_LINES.length} are on both channels so far`);
+    if (ev.gapIds.length > 0) {
+      // The file has a line the bridge lacks. Read the bridge again at least a second after the file showed it.
+      const first = Math.min(...ev.gapIds.map((id) => scan.fileSeenAt.get(id) ?? readAt));
+      const wait = first + GAP_RECHECK_MS - Date.now();
+      if (wait > 0) await napUnref(wait);
+      if (!(await readBridge())) return waiting('the logs could not be compared completely yet');
+      if (scan.bridgeLost) return waiting('the bridge lost events while the canary was read, so the logs cannot be compared completely');
+      ev = evaluate();
+      if (ev.bad.length === 0) return await markProven(ctx, s, c);
     }
-    if (bad.length === 0) {
-      const detail = `${CANARY_LINES.length} canary lines (warnings and errors) arrived on the bridge channel and in fxserver.log with matching keys`;
-      s.canary = { ...c, status: 'proven', detail };
-      s.canaryProven = true;
-      return { state: 'proven', detail };
-    }
-    const detail = `canary check incomplete: ${bad.join('; ')}`;
-    if (gapOnly) {
-      noteGap(ctx, `canary lines reached fxserver.log but not the bridge channel: ${bad.join('; ')}`);
+    const detail = `canary check incomplete: ${ev.bad.join('; ')}`;
+    if (ev.gapIds.length > 0) {
+      noteGap(ctx, `canary lines reached fxserver.log but not the bridge channel: ${ev.bad.join('; ')}`);
       s.canary = { ...c, status: 'failed', detail };
       return { state: 'gap', detail };
     }
-    if (now - c.sentAt < CANARY_GIVE_UP_MS) return { state: 'waiting', detail };
+    if (elapsed < CANARY_GIVE_UP_MS) return waiting(detail);
     s.canary = { ...c, status: 'failed', detail };
     return { state: 'failed', detail };
   } catch {
     return { state: 'waiting', detail: 'the canary comparison could not be run' };
   }
+}
+
+async function markProven(ctx: AppContext, s: Session, c: CanaryState): Promise<CanaryCheck> {
+  // The proof belongs to this run of the bridge: remember its boot id and event counter.
+  let ping: BridgePingResponse | undefined;
+  try {
+    ping = await ctx.bridge.ping();
+  } catch {
+    ping = undefined;
+  }
+  if (c.bootId !== undefined && ping?.bootId !== undefined && ping.bootId !== c.bootId) {
+    s.canary = { status: 'idle', detail: 'the bridge restarted after the canary was printed, so it proves nothing' };
+    return { state: 'none', detail: s.canary.detail! };
+  }
+  const bootId = ping?.bootId ?? c.bootId;
+  const seq = ping?.eventSeq ?? c.scan?.bridge.bridge;
+  // A gap of this session, or one another process recorded for this bridge boot, outranks a canary that came through.
+  if (s.bridgeGap || !saveProof(ctx, { bootId, eventSeq: seq })) {
+    const detail = s.bridgeGap ? 'a gap was found in this session, so the canary proves nothing' : 'another MCP process recorded a gap for this bridge boot, so the canary proves nothing';
+    if (!s.bridgeGap) s.bridgeGap = detail;
+    s.canary = { ...c, status: 'failed', detail };
+    s.canaryProven = false;
+    s.proofFromCache = false;
+    return { state: 'gap', detail };
+  }
+  const detail = `${CANARY_LINES.length} canary lines (warnings and errors) arrived on the bridge channel and in fxserver.log with matching keys`;
+  s.canary = { ...c, status: 'proven', detail };
+  s.canaryProven = true;
+  s.proofFromCache = false;
+  s.proofBootId = bootId;
+  s.proofSeq = seq;
+  return { state: 'proven', detail };
+}
+
+/**
+ * Checks that a held proof still belongs to the running bridge, with the ping of the precheck. A different boot id, or
+ * an event counter that went back (old bridges without a boot id), means the bridge restarted: every proof is dropped
+ * and a new canary is asked for. Returns the reason when a proof was dropped.
+ */
+export async function checkProofIdentity(ctx: AppContext, ping: BridgePingResponse | undefined): Promise<string | undefined> {
+  const s = sessionOf(ctx);
+  if (!s.canaryProven && !s.proven) return undefined;
+  let reason: string | undefined;
+  let seq = ping?.eventSeq;
+  if (ping?.bootId !== undefined && s.proofBootId !== undefined && ping.bootId !== s.proofBootId) {
+    reason = 'the bridge restarted since the proof (its boot id changed)';
+  } else {
+    if (seq === undefined) {
+      try {
+        seq = (await ctx.bridge.events(undefined, 1)).next;
+      } catch {
+        seq = undefined;
+      }
+    }
+    if (seq !== undefined && s.proofSeq !== undefined && seq < s.proofSeq) reason = 'the bridge event counter went back since the proof, so the bridge restarted';
+  }
+  if (reason) {
+    s.canaryProven = false;
+    s.proofFromCache = false;
+    dropProof(ctx);
+    s.proven = false;
+    s.parityMatched = 0;
+    s.parityKeys.clear();
+    s.proofBootId = undefined;
+    s.proofSeq = undefined;
+    s.canary = { status: 'idle', detail: reason };
+    s.pending = undefined;
+    startCanary(ctx);
+    return reason;
+  }
+  // First time this proof is checked (for example a proof from compared lines): take the current ids as the baseline.
+  s.proofBootId ??= ping?.bootId;
+  if (seq !== undefined) s.proofSeq = Math.max(s.proofSeq ?? 0, seq);
+  return undefined;
+}
+
+/**
+ * fastProven, with the identity of the proof checked by a fresh ping right now. Every short window (fast restart stop,
+ * short scenario drain) uses this at its stop moment: a proof from an earlier run of the bridge (server or mcp_bridge
+ * restarted since) must not shorten a window. A ping that fails, or a bridge that answers with neither a boot id nor an
+ * event counter, gives false: the identity cannot be checked, so the long window is used.
+ */
+export async function fastProvenFresh(ctx: AppContext): Promise<boolean> {
+  if (!fastProven(ctx)) return false;
+  let ping: BridgePingResponse;
+  try {
+    ping = await ctx.bridge.ping();
+  } catch {
+    return false;
+  }
+  if (ping.bootId === undefined && ping.eventSeq === undefined) {
+    // An old bridge: fall back to the ring counter, which checkProofIdentity reads itself.
+    try {
+      await ctx.bridge.events(undefined, 1);
+    } catch {
+      return false;
+    }
+  }
+  await checkProofIdentity(ctx, ping);
+  if (gapRecorded(ctx, ping.bootId ?? sessionOf(ctx).proofBootId)) {
+    // Another process saw the bridge channel miss lines for this bridge boot: no proof holds, ours included.
+    const s = sessionOf(ctx);
+    s.bridgeGap ??= 'another MCP process recorded a gap for this bridge boot';
+    s.proven = false;
+    s.canaryProven = false;
+    s.proofFromCache = false;
+    return false;
+  }
+  if (sessionOf(ctx).proofFromCache && loadProof(ctx, ping).record === undefined) {
+    // The shared proof file is gone (another process found a gap, or it expired): this process holds no proof of its own.
+    const s = sessionOf(ctx);
+    s.proofFromCache = false;
+    s.canaryProven = false;
+    s.canary = { status: 'idle', detail: 'the cached proof is gone' };
+    startCanary(ctx);
+  }
+  return fastProven(ctx);
 }

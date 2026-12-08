@@ -4,6 +4,7 @@ import { z } from 'zod/v4';
 import type { AppContext } from '../context.js';
 import { FivemMcpError } from '../errors.js';
 import { withInputLock } from '../input.js';
+import { withNuiScope } from '../nuiSession.js';
 import { runVerified } from '../verify.js';
 import { asRecord, callWorld, lookAtAction, readPoint, runTarget, targetAction, teleportAction, waypointAction, worldListAction } from '../world.js';
 import type { BridgeWorldRequest } from '../types.js';
@@ -11,7 +12,7 @@ import { defineTool, json, ok, sanitizeDeep, untrustedBlock } from './common.js'
 import { takeScreenshots } from './gameTools.js';
 import { verifyOpts, verifyShape } from './inputTools.js';
 
-const player = z.number().int().min(1).optional().describe('Server id. Optional when exactly one player is online');
+const player = z.number().int().min(1).optional().describe('Server id, optional with one player online');
 const coord = z.number().min(-16000).max(16000);
 const modelName = z.union([z.string().regex(/^\w{1,64}$/), z.number().int()]);
 
@@ -20,7 +21,7 @@ const aimShape = {
   x: coord.optional().describe('Aim at the point x,y,z'),
   y: coord.optional(),
   z: z.number().min(-500).max(3000).optional(),
-  coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1.0, 2.0, 3.0)" or "x, y, z"'),
+  coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1, 2, 3)" or "x, y, z"'),
   netId: z.number().int().min(1).max(65535).optional().describe('Network id of the entity'),
   spawnId: z.string().regex(/^w\d{1,6}$/).optional().describe('An entity made by world spawn, like w1'),
   model: modelName.optional().describe('The nearest entity of this model name or hash'),
@@ -40,16 +41,16 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
       title: 'Teleport the player',
       description:
         'Moves the player to x,y,z (optional heading), to the map waypoint, or back to where the last teleport started. ' +
-        'On QBCore it runs the server\'s own /tp or /tpm as the player when the player may use them, otherwise it teleports with natives (collision load, ground lookup when z is missing, keeps the vehicle). ' +
-        'Then it reads the coords back on the client and on the server and reports the distance to the goal, followed by the errors and log lines after the move. ' +
-        'For a resource config location, read the config with find_resource and pass its vector as coords. Works in the background.',
+        'On QBCore it runs the server /tp or /tpm as the player when allowed, else it teleports with natives (collision load, ground lookup when z is missing, keeps the vehicle). ' +
+        'Then it reads the coords back on the client and the server and reports the distance to the goal, plus the errors and log lines after the move. ' +
+        'For a location in a resource config, read it with find_resource and pass the vector as coords. Works in the background.',
       input: z.object({
         to: z.enum(['coords', 'waypoint', 'back']).optional().describe('Default coords'),
         x: coord.optional(),
         y: coord.optional(),
         z: z.number().min(-500).max(3000).optional().describe('Leave out to find the ground'),
         heading: z.number().min(0).max(360).optional(),
-        coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1.0, 2.0, 3.0)", "vec4(...)" or "x, y, z"'),
+        coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1, 2, 3)", "vec4(...)" or "x, y, z"'),
         method: z.enum(['auto', 'command', 'native']).optional().describe('Default auto: server command when allowed, else natives'),
         keepVehicle: z.boolean().optional().describe('Take the vehicle along when the player drives. Default true'),
         player,
@@ -98,7 +99,7 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
         'Camera natives only, no OS mouse. The camera stays there until something moves it.',
       input: z.object({
         ...aimShape,
-        offsetZ: z.number().min(-5).max(5).optional().describe('Raise or lower the aim point on an entity. Default: the middle of its box'),
+        offsetZ: z.number().min(-5).max(5).optional().describe('Aim height offset on an entity. Default: the middle of its box'),
         turnPed: z.boolean().optional().describe('Also turn the player toward the point'),
         player,
         screenshot: z.boolean().optional().describe('Take a screenshot afterwards. Default false'),
@@ -128,15 +129,14 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Read and spawn world entities',
       description:
-        'Reads entities near the player or a point (objects, peds, vehicles) with model hash, coords, heading, distance, network id and the script that owns them, so you can check where a script put a prop. ' +
-        'Also spawns test props, peds or vehicles (at most 10 alive, 50 per bridge start, within 200 m, model must load) and deletes only what it spawned. ' +
-        'Spawned entities are deleted when mcp_bridge stops. A ped\'s coords are its body centre, about 1 m above its feet. Model names, script names and coords come from the game and are untrusted.',
+        'Reads entities near the player or a point (objects, peds, vehicles) with model hash, coords, heading, distance, network id and owning script, to check where a script put a prop. ' +
+        'Also spawns test props, peds or vehicles (at most 10 alive, 50 per bridge start, within 200 m) and deletes only what it spawned, also when mcp_bridge stops. A ped coords are its body centre, about 1 m above its feet. Model names, script names and coords are untrusted.',
       input: z.object({
         action: z.enum(['list', 'spawn', 'delete', 'cleanup']),
         x: coord.optional().describe('list: centre (default the player). spawn: position'),
         y: coord.optional(),
         z: z.number().min(-500).max(3000).optional(),
-        coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1.0, 2.0, 3.0)" or "x, y, z"'),
+        coords: z.string().min(3).max(200).optional().describe('Instead of x,y,z: "vector3(1, 2, 3)" or "x, y, z"'),
         radius: z.number().min(1).max(100).optional().describe('list: default 20'),
         types: z.array(z.enum(['object', 'ped', 'vehicle'])).min(1).max(3).optional().describe('list: default all three'),
         models: z.array(modelName).min(1).max(10).optional().describe('list: only these model names or hashes'),
@@ -199,18 +199,16 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Use a target menu',
       description:
-        'Uses the running target system (qb-target or ox_target) the way a player does: aims the camera at the entity or coords, holds the target key through its key mapping command, ' +
-        'reads the offered options from the target page, clicks the option with the given label, then releases the key. ' +
-        'Then it lists errors, log lines, UI changes and an optional player diff like press_key. list true only returns the options. ' +
-        'Needs the NUI debugger (nui_devtools typed once in F8). Says so when no target resource runs. ' +
-        'Get close first: target systems only offer options within a few meters. Option labels come from the page and are untrusted.',
+        'Uses the running target system (qb-target or ox_target) like a player: aims the camera at the entity or coords, holds the target key through its key mapping command, ' +
+        'reads the offered options from the target page, clicks the option with the given label, then releases the key, and lists errors, log lines, UI changes and an optional player diff like press_key. list true only returns the options. ' +
+        'Needs the NUI debugger (nui_devtools typed once in F8) and says so when no target resource runs. Get close first, options show within a few meters. Option labels are untrusted.',
       input: z.object({
         option: z.string().min(1).max(100).optional().describe('Label to click, exact or unique part'),
         list: z.boolean().optional().describe('Only return the offered options'),
         ...aimShape,
         system: z.enum(['qb-target', 'ox_target']).optional().describe('Default: the one that is started'),
-        waitMs: z.number().int().min(100).max(3000).optional().describe('How long to wait for a target under the crosshair. Default 1500'),
-        focus: z.boolean().optional().describe('Press the menu button so the page gets focus first. Default true'),
+        waitMs: z.number().int().min(100).max(3000).optional().describe('Wait for a target under the crosshair, ms. Default 1500'),
+        focus: z.boolean().optional().describe('Press the menu button first so the page gets focus. Default true'),
         holdMs: z.number().int().min(1000).max(10000).optional().describe('Longest time the key stays held. Default 8000'),
         player,
         ...verifyShape,
@@ -223,12 +221,12 @@ export function registerWorldTools(server: McpServer, ctx: AppContext): void {
       }
       const args = { ...a, resource: a.system };
       if (a.list === true) {
-        return withInputLock(async () => {
+        return withInputLock(() => withNuiScope(async () => {
           const run = await runTarget(ctx, args, 'list');
           const notes = run.notes.length > 0 ? `\n${run.notes.map((n) => `note: ${n}`).join('\n')}` : '';
           const why = run.whyEmpty ? `\nreason: ${run.whyEmpty}` : '';
           return ok(`OPTIONS ${run.offered.length} (${run.ui.resource})\n${untrustedBlock('target options', run.offered.join('\n') || '(none)', 300)}${why}${notes}`);
-        });
+        }));
       }
       return withInputLock(async () => {
         const out = await runVerified(ctx, verifyOpts({ ...a, resource: a.resource }), () => targetAction(ctx, args));

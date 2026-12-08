@@ -37,6 +37,8 @@ end
 RegisterCommand('selftest_ui', function() setUi(not uiOpen) end, false)
 
 RegisterNUICallback('buttonClicked', function(_, cb)
+    local trapCfg = json.decode(LoadResourceFile(RES, 'traps.json') or '{}') or {}
+    if trapCfg.cliNui then error('TRAP error in the NUI button callback') end
     print('[' .. RES .. '] MARK nui button clicked')
     cb({ ok = true })
 end)

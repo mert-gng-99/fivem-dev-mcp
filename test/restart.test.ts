@@ -10,8 +10,9 @@ import type { AppContext } from '../src/context.js';
 import { DevconClient } from '../src/devcon.js';
 import { explainError } from '../src/explain.js';
 import { lateErrorsText } from '../src/tools/common.js';
-import { collectLate, fastProven, sessionOf, takeLate } from '../src/lateErrors.js';
-import { restartAndVerify } from '../src/restart.js';
+import { collectLate, fastProven, fastProvenFresh, sessionOf, takeLate } from '../src/lateErrors.js';
+import { isCanary } from '../src/canary.js';
+import { lostEnsureSentence, pendingWindowOf, probeLostEnsure, restartAndVerify } from '../src/restart.js';
 import type { BridgeEvent, Config } from '../src/types.js';
 
 const H = Buffer.from([0xff, 0xff, 0xff, 0xff]);
@@ -33,6 +34,12 @@ interface Env {
   bridgeDropNext?: number;
   /** Runs when the mock bridge gets POST /canary. Without it the route answers not_found, like an older bridge copy. */
   onCanary?: (nonce: string) => void;
+  /** Number of POST /canary calls the mock bridge got. */
+  canaryCalls?: number;
+  /** The mock bridge answers POST /canary with rate_limited (retryAfterSec 10). */
+  canaryRateLimited?: boolean;
+  /** Reported by the mock bridge ping as bootId, with eventSeq, like a bridge with the bootid feature. */
+  bootId?: string;
   close: () => Promise<void>;
 }
 
@@ -92,10 +99,14 @@ async function setup(opts: { rcon?: boolean; bridge?: boolean } = {}): Promise<E
         env.bridgeDropNext = 0;
         send({ ok: true, events: evs, next: evs.length ? evs.at(-1)!.seq + 1 : since > 0 ? since : nextSeq, dropped });
       } else if (url.pathname === '/mcp_bridge/ping') {
-        send({ ok: true, bridge: 'mcp_bridge', version: 1, serverTime: Date.now(), players: env.players });
+        send({ ok: true, bridge: 'mcp_bridge', version: 1, serverTime: Date.now(), players: env.players, ...(env.bootId !== undefined ? { bootId: env.bootId, eventSeq: (env.bridgeEvents.at(-1)?.seq ?? 0) + 1, features: ['bootid'] } : {}) });
       } else if (url.pathname === '/mcp_bridge/resources' && env.resourceStates) {
         send({ ok: true, resources: Object.entries(env.resourceStates).map(([name, state]) => ({ name, state, path: '' })) });
+      } else if (url.pathname === '/mcp_bridge/canary' && env.canaryRateLimited) {
+        env.canaryCalls = (env.canaryCalls ?? 0) + 1;
+        send({ ok: false, error: 'rate_limited', message: 'canary lines are printed at most once per 10 seconds', retryAfterSec: 10 });
       } else if (url.pathname === '/mcp_bridge/canary' && env.onCanary) {
+        env.canaryCalls = (env.canaryCalls ?? 0) + 1;
         env.onCanary((JSON.parse(body) as { nonce: string }).nonce);
         send({ ok: true, printed: 4 });
       } else if (url.pathname === '/mcp_bridge/command') {
@@ -284,6 +295,22 @@ describe('restart_and_verify', () => {
     expect(r.errors[0]).toMatchObject({ source: 'lua_check', file: '@badres/client.lua', line: 1 });
     expect(r.errors[0]!.location?.context[0]).toMatch(/local x = = 1/);
     expect(env.rconGot).toEqual([]);
+  });
+
+  it('review round 4: a manifest that names a missing script file restarts, and the result names the file first', async () => {
+    const dir = join(env.dir, 'resources', '[test]', 'myres');
+    write(
+      join(dir, 'fxmanifest.lua'),
+      ["fx_version 'cerulean'", "game 'gta5'", "server_script 'server/main.lua'", "client_script 'no_such_client_file.lua'", "client_script 'client/*.lua'", "shared_script '@qb-core/shared/locale.lua'", ''].join('\n'),
+    );
+    env.onCommand = (cmd) => (cmd === 'ensure myres' ? 'Started resource myres' : '');
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', ...fast });
+    expect(r.precheck.missingScripts).toEqual(['client_script no_such_client_file.lua']);
+    expect(r.precheck.missingTotal).toBe(1);
+    expect(r.notes.join(' ')).toMatch(/do not exist, so FXServer starts myres without them/);
+    const { renderRestart } = await import('../src/tools/restartRender.js');
+    const head = renderRestart(r, false).split('\n')[0]!;
+    expect(head).toMatch(/1 SCRIPT FILE\(S\) NAMED BY THE MANIFEST DO NOT EXIST and were not loaded: client_script no_such_client_file.lua/);
   });
 
   it('unknown resource is an actionable error', async () => {
@@ -493,6 +520,118 @@ describe('restart_and_verify review regressions', () => {
     expect(env.bridgeGot).toEqual([]);
     expect(r.status).toBe('PASS');
     expect(r.notes.join('\n')).toMatch(/not re-sent/);
+  });
+
+  it('live: an ensure whose RCON reply timed out and that never ran says so in the TIMEOUT notes', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'started' };
+    env.rconSilent = (cmd) => cmd.startsWith('ensure');
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', ...fast, timeoutMs: 600 });
+    expect(r.status).toBe('TIMEOUT');
+    expect(r.notes.join('\n')).toMatch(/most likely never ran/);
+    expect(r.notes.join('\n')).toMatch(/no stop and no start/);
+    expect(env.rconGot.filter((c) => c.startsWith('ensure'))).toHaveLength(1);
+    expect(env.bridgeGot).toEqual([]);
+  });
+
+  it('review round 4: a lost reply that the bridge shows never ran ends early, and the retry in the same process goes through the bridge', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'started' };
+    env.rconSilent = (cmd) => cmd.startsWith('ensure');
+    env.onCommand = (cmd) => {
+      if (cmd === 'ensure myres' && env.bridgeGot.includes(cmd)) {
+        pushBridge('resource', 'Starting resource myres', 'info', { channel: 'resources', resource: 'myres' });
+        pushBridge('resource', 'Started resource myres', 'info', { channel: 'resources', resource: 'myres' });
+        appendFileSync(env.log, '[           resources] Starting resource myres\n[           resources] Started resource myres\n');
+      }
+      return '';
+    };
+    const t = Date.now();
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', settleMs: 300, pollMs: 50, timeoutMs: 20000 });
+    expect(r.status).toBe('TIMEOUT');
+    expect(Date.now() - t).toBeLessThan(9000);
+    const notes = r.notes.join('\n');
+    expect(notes).toMatch(/the wait ended early: 2 bridge probes/);
+    expect(notes).toMatch(/most likely never ran/);
+    expect(notes).not.toMatch(/within 20000 ms/);
+    expect(env.rconGot.filter((c) => c.startsWith('ensure'))).toHaveLength(1);
+    expect(env.bridgeGot).toEqual([]);
+    // The retry: RCON is treated as busy for a few seconds, so the ensure goes through the bridge and is not dropped.
+    const again = await restartAndVerify(env.ctx, { resource: 'myres', settleMs: 300, pollMs: 50, timeoutMs: 6000 });
+    expect(again.status).toBe('PASS');
+    expect(env.bridgeGot).toContain('ensure myres');
+    expect(again.notes.join('\n')).toMatch(/an RCON reply timed out moments ago/);
+  }, 30_000);
+
+  it('review round 4: a lost reply is not ended early while the resource is starting', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'starting' };
+    env.rconSilent = (cmd) => cmd.startsWith('ensure');
+    const t = Date.now();
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', settleMs: 300, pollMs: 50, timeoutMs: 7000, hungStartMs: 60000 });
+    expect(r.status).toBe('TIMEOUT');
+    expect(Date.now() - t).toBeGreaterThanOrEqual(7000);
+    expect(r.notes.join('\n')).not.toMatch(/ended early/);
+  }, 30_000);
+
+  it('R3: a lost reply with a stop line in the bridge ring is never called "never ran"', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'stopped' };
+    env.rconSilent = (cmd) => cmd.startsWith('ensure');
+    env.onCommand = (cmd) => {
+      if (cmd === 'ensure myres') pushBridge('resource', 'Stopping resource myres', 'info', { channel: 'resources', resource: 'myres' });
+      return '';
+    };
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', ...fast, timeoutMs: 3000 });
+    expect(r.status).toBe('TIMEOUT');
+    const notes = r.notes.join('\n');
+    expect(notes).not.toMatch(/never ran/);
+    expect(notes).toMatch(/DID run/);
+    expect(env.rconGot.filter((c) => c.startsWith('ensure'))).toHaveLength(1);
+    expect(env.bridgeGot).toEqual([]);
+  });
+
+  it('R3: a lost reply with a start in the bridge ring is a trusted start, the ensure is not sent again', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'started' };
+    env.rconSilent = (cmd) => cmd.startsWith('ensure');
+    env.onCommand = (cmd) => {
+      if (cmd === 'ensure myres') {
+        pushBridge('resource', 'Starting resource myres', 'info', { channel: 'resources', resource: 'myres' });
+        pushBridge('resource', 'Started resource myres', 'info', { channel: 'resources', resource: 'myres' });
+        appendFileSync(env.log, '[           resources] Starting resource myres\n[           resources] Started resource myres\n');
+      }
+      return '';
+    };
+    const r = await restartAndVerify(env.ctx, { resource: 'myres', ...fast });
+    expect(r.status).toBe('PASS');
+    expect(r.startSignal).toBe('bridge');
+    expect(env.rconGot.filter((c) => c.startsWith('ensure'))).toHaveLength(1);
+    expect(env.bridgeGot).toEqual([]);
+  });
+
+  it('R3: the probe finds lifecycle lines after the mark and ignores other resources and earlier seqs', async () => {
+    env = await setup({ bridge: true });
+    env.resourceStates = { myres: 'started' };
+    const life = { channel: 'resources' };
+    pushBridge('resource', 'Started resource myres', 'info', life);
+    pushBridge('resource', 'Started resource myres2', 'info', life);
+    pushBridge('resource', 'Starting resource myres', 'info', life);
+    pushBridge('console', 'Starting resource myres', 'info', { channel: 'script:other' });
+    const p = await probeLostEnsure(env.ctx, 'myres', 2);
+    expect(p.asked).toBe(true);
+    expect(p.startSeen).toBe(true);
+    expect(p.stopSeen).toBe(false);
+    expect(p.events.map((e) => e.seq)).toEqual([3]);
+    expect(p.state).toBe('started');
+    const none = await probeLostEnsure(env.ctx, 'myres', 5);
+    expect(none.asked).toBe(true);
+    expect(none.startSeen).toBe(false);
+    expect(lostEnsureSentence('myres', 600, none)).toMatch(/most likely never ran/);
+    expect(lostEnsureSentence('myres', 600, p)).toMatch(/DID run/);
+    const unknown = await probeLostEnsure(env.ctx, 'myres', undefined);
+    expect(unknown.asked).toBe(false);
+    expect(lostEnsureSentence('myres', 600, unknown)).not.toMatch(/never ran/);
   });
 });
 
@@ -950,6 +1089,7 @@ describe('restart_and_verify timing, windows and early exits', () => {
 
 /** The four canary lines as the bridge prints them: to its own event ring and, a little later, to fxserver.log. */
 function printCanary(nonce: string, over: { skipBridge?: string; skipFile?: string } = {}): void {
+  const none = (id: string, skip: string | undefined): boolean => skip === 'all' || id === skip;
   const note = ' (printed by the MCP server canary check, not a real %s)';
   const lines: { id: string; level: 'warn' | 'error'; text: string }[] = [
     { id: 'warn-1', level: 'warn', text: `Warning: MCP-CANARY ${nonce} warn-1${note.replace('%s', 'warning')}` },
@@ -958,8 +1098,8 @@ function printCanary(nonce: string, over: { skipBridge?: string; skipFile?: stri
     { id: 'error-2', level: 'error', text: `SCRIPT ERROR: @mcp_bridge/canary.lua:2: MCP-CANARY ${nonce} error-2${note.replace('%s', 'error')}` },
   ];
   for (const l of lines) {
-    if (l.id !== over.skipBridge) pushBridge('console', l.text, l.level, { channel: 'script:mcp_bridge', resource: 'mcp_bridge' });
-    if (l.id !== over.skipFile) appendFileSync(env.log, `[script:mcp_bridge] ${l.text}\n`);
+    if (!none(l.id, over.skipBridge)) pushBridge('console', l.text, l.level, { channel: 'script:mcp_bridge', resource: 'mcp_bridge' });
+    if (!none(l.id, over.skipFile)) appendFileSync(env.log, `[script:mcp_bridge] ${l.text}\n`);
   }
 }
 
@@ -1103,30 +1243,144 @@ describe('canary proof for the short window', () => {
   }
   const go = (extra: Record<string, unknown> = {}) => restartAndVerify(env.ctx, { resource: 'myres', settleMs: 300, pollMs: 50, timeoutMs: 3000, ...extra });
 
-  it('a clean session turns the short window on at the next restart, canary lines never show up in results', async () => {
+  it('the canary starts with the first restart and proves the channel at once: the first restart already gets the short window, canary lines never show up in results', async () => {
     env = await setup({ rcon: false, bridge: true });
     env.onCanary = (n) => printCanary(n);
     startQuiet();
     const first = await go();
-    expect(first.window.mode).toBe('full');
-    await sessionOf(env.ctx).canaryTask;
-    expect(sessionOf(env.ctx).canary.status).toBe('sent');
-    // Confirming comes no sooner than 8 s after the lines were printed.
-    const soon = await go();
-    expect(soon.window.mode).toBe('full');
-    expect(soon.window.reason).toMatch(/Canary: the canary lines were printed/);
-    expect(sessionOf(env.ctx).canaryProven).toBe(false);
-    age();
-    const second = await go();
     expect(sessionOf(env.ctx).canaryProven).toBe(true);
+    expect(first.window.mode).toBe('fast');
+    expect(first.window.reason).toMatch(/canary lines proved the bridge channel/);
+    const second = await go();
     expect(second.window.mode).toBe('fast');
-    expect(second.window.reason).toMatch(/Canary proof: 4 canary lines/);
-    for (const r of [first, soon, second]) {
+    expect(env.canaryCalls).toBe(1);
+    for (const r of [first, second]) {
       expect(JSON.stringify(r)).not.toMatch(/MCP-CANARY/);
       expect(r.errors).toEqual([]);
       expect(r.unrelated).toEqual([]);
     }
     expect(fastProvenForTest()).toBe(true);
+  });
+
+  /** Canary lines that reach the bridge ring at once and fxserver.log only after `fileDelayMs`, as txAdmin flushes. */
+  function lateFileCanary(fileDelayMs: number | undefined): void {
+    env.onCanary = (n) => {
+      printCanary(n, { skipFile: 'all' });
+      if (fileDelayMs !== undefined) setTimeout(() => printCanary(n, { skipBridge: 'all' }), fileDelayMs);
+    };
+  }
+
+  it('a canary that is only sent starts a tentative fast window, and the proof landing before its end keeps it fast', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    lateFileCanary(400);
+    startQuiet();
+    const first = await go({ settleMs: 1200 });
+    expect(first.window.mode).toBe('fast');
+    expect(first.window.reason).toMatch(/tentative/);
+    expect(first.window.reason).toMatch(/proof was confirmed before the fast window ended/);
+    expect(sessionOf(env.ctx).canaryProven).toBe(true);
+    expect(JSON.stringify(first)).not.toMatch(/MCP-CANARY/);
+  });
+
+  it('a canary still missing at the fast end downgrades to the full window, measured from the last extending line', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    lateFileCanary(undefined);
+    startQuiet();
+    const first = await go({ settleMs: 600 });
+    expect(first.window.mode).toBe('full');
+    expect(first.window.reason).toMatch(/proof was still missing/);
+    // The full quiet period counts from the start signal: the window was not cut short by the switch.
+    expect(first.window.watchedAfterStartMs).toBeGreaterThanOrEqual(580);
+    expect(sessionOf(env.ctx).bridgeGap).toBeUndefined();
+    expect(sessionOf(env.ctx).canaryProven).toBe(false);
+  });
+
+  it('a rate limited canary is final: full window that says so, no gap, and no second request before retryAfter', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.canaryRateLimited = true;
+    startQuiet();
+    const first = await go();
+    expect(first.window.mode).toBe('full');
+    expect(first.window.reason).toMatch(/rate limited/);
+    const second = await go();
+    expect(second.window.mode).toBe('full');
+    expect(env.canaryCalls).toBe(1);
+    expect(sessionOf(env.ctx).canary.status).toBe('rate_limited');
+    expect(sessionOf(env.ctx).bridgeGap).toBeUndefined();
+  });
+
+  it('a canary line a foreign resource prints with any nonce is not hidden', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.onCanary = (n) => printCanary(n);
+    startQuiet();
+    await go();
+    const foreign = 'ffffffffffffffff';
+    expect(isCanary({ text: `Warning: MCP-CANARY ${foreign} warn-1`, channel: 'script:evil', resource: 'evil' })).toBe(false);
+  });
+
+  it('a different boot id of the bridge drops the proof: full window at the next restart, new canary asked for', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.bootId = 'aaaaaaaaaaaaaaaa';
+    env.onCanary = (n) => printCanary(n);
+    startQuiet();
+    const first = await go();
+    expect(first.window.mode).toBe('fast');
+    expect(sessionOf(env.ctx).proofBootId).toBe('aaaaaaaaaaaaaaaa');
+    env.bootId = 'bbbbbbbbbbbbbbbb';
+    lateFileCanary(undefined);
+    const second = await go({ settleMs: 400 });
+    expect(second.window.mode).toBe('full');
+    expect(second.window.reason).toMatch(/boot id changed/);
+    expect(env.canaryCalls).toBe(2);
+  });
+
+  it('review: a bridge that restarts after the precheck (new boot id) makes the fast end downgrade to the full window', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.bootId = 'aaaaaaaaaaaaaaaa';
+    env.onCanary = (n) => printCanary(n);
+    startQuiet();
+    const first = await go();
+    expect(first.window.mode).toBe('fast');
+    lateFileCanary(undefined);
+    const quiet = env.onCommand;
+    env.onCommand = (cmd) => {
+      const out = quiet(cmd);
+      // The bridge restarts while this window runs: the precheck still saw the old boot id.
+      if (cmd === 'ensure myres') env.bootId = 'bbbbbbbbbbbbbbbb';
+      return out;
+    };
+    const second = await go({ settleMs: 600 });
+    expect(second.window.mode).toBe('full');
+    expect(second.window.reason).toMatch(/checked once more and did not hold/);
+    expect(second.window.watchedAfterStartMs).toBeGreaterThanOrEqual(580);
+    expect(fastProven(env.ctx)).toBe(false);
+  });
+
+  it('review: fastProvenFresh drops a proof of an earlier bridge run and keeps a current one', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.bootId = 'aaaaaaaaaaaaaaaa';
+    env.onCanary = (n) => printCanary(n);
+    startQuiet();
+    await go();
+    expect(await fastProvenFresh(env.ctx)).toBe(true);
+    env.bootId = 'cccccccccccccccc';
+    lateFileCanary(undefined);
+    expect(await fastProvenFresh(env.ctx)).toBe(false);
+    expect(fastProven(env.ctx)).toBe(false);
+  });
+
+  it('an event counter that went back (old bridge without a boot id) drops the proof as well', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.onCanary = (n) => printCanary(n);
+    startQuiet();
+    const first = await go();
+    expect(first.window.mode).toBe('fast');
+    // The bridge restarted: its ring starts again.
+    env.bridgeEvents.length = 0;
+    lateFileCanary(undefined);
+    const second = await go({ settleMs: 400 });
+    expect(second.window.mode).toBe('full');
+    expect(second.window.reason).toMatch(/went back/);
   });
 
   it('thorough, an old bridge without the route and server JS stay on the full window', async () => {
@@ -1248,4 +1502,173 @@ describe('refresh only when the resource folder changed', () => {
     await go();
     expect(cmds.filter((c) => c === 'refresh')).toHaveLength(3);
   }, 40_000);
+});
+
+describe('the manifest is re-read on every restart', () => {
+  it('a server JS file added after the first scan gets the full JS rule at the next restart', async () => {
+    env = await setup({ rcon: true, bridge: false });
+    env.onCommand = (cmd) => (cmd === 'ensure myres' ? 'Started resource myres' : '');
+    const go = () => restartAndVerify(env.ctx, { resource: 'myres', settleMs: 200, pollMs: 50, timeoutMs: 3000 });
+    const first = await go();
+    expect(first.notes.join(' ')).not.toMatch(/server JS/);
+    write(join(env.dir, 'resources', '[test]', 'myres', 'fxmanifest.lua'), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server/main.lua'\nserver_script 'server/x.js'\n");
+    write(join(env.dir, 'resources', '[test]', 'myres', 'server', 'x.js'), 'console.log(1)\n');
+    const second = await go();
+    expect(second.notes.join(' ')).toMatch(/server JS/);
+    expect(second.window.mode).toBe('full');
+  }, 30_000);
+
+  it('a client_script added after the first scan makes the client start expected', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.players = [{ id: 1, name: 'dev' }];
+    env.onCommand = (cmd) => {
+      if (cmd === 'ensure myres') {
+        pushBridge('resource', 'Starting resource myres', 'info', { channel: 'resources', resource: 'myres' });
+        pushBridge('resource', 'Started resource myres', 'info', { channel: 'resources', resource: 'myres' });
+      }
+      return '';
+    };
+    const go = () => restartAndVerify(env.ctx, { resource: 'myres', settleMs: 200, pollMs: 50, timeoutMs: 3000 });
+    const first = await go();
+    expect(first.clientStart).toBeUndefined();
+    write(join(env.dir, 'resources', '[test]', 'myres', 'fxmanifest.lua'), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server/main.lua'\nclient_script 'c.lua'\n");
+    write(join(env.dir, 'resources', '[test]', 'myres', 'c.lua'), 'local b = 2\n');
+    const second = await go();
+    expect(second.clientStart).toBe('not seen');
+    expect(second.status).toBe('INCOMPLETE');
+  }, 30_000);
+});
+
+describe('deferWindow: the window keeps running after an early return', () => {
+  const startsAt = (extra: () => void = () => undefined, res = 'myres'): void => {
+    env.onCommand = (cmd) => {
+      if (cmd === `ensure ${res}`) {
+        pushBridge('resource', `Starting resource ${res}`, 'info', { channel: 'resources', resource: res });
+        pushBridge('resource', `Started resource ${res}`, 'info', { channel: 'resources', resource: res });
+        appendFileSync(env.log, `[           resources] Starting resource ${res}\n[           resources] Started resource ${res}\n`);
+        extra();
+      }
+      return '';
+    };
+  };
+  const bridgeError = (res: string, text: string): void => {
+    pushBridge('console', `SCRIPT ERROR: @${res}/server/main.lua:5: ${text}`, 'error', { channel: `script:${res}`, resource: res });
+    appendFileSync(env.log, `[script:${res}] SCRIPT ERROR: @${res}/server/main.lua:5: ${text}\n`);
+  };
+  const go = (extra: Record<string, unknown> = {}, res = 'myres') => restartAndVerify(env.ctx, { resource: res, settleMs: 1500, pollMs: 50, timeoutMs: 5000, ...extra });
+
+  it('clean case: returns about 500 ms after the start, the window finishes in the background and gives the same final result', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.onCanary = (n) => printCanary(n);
+    startsAt();
+    const t0 = Date.now();
+    const early = await go({ deferWindow: true });
+    const earlyMs = Date.now() - t0;
+    const pw = pendingWindowOf(early);
+    expect(pw).toBeDefined();
+    expect(early.status).toBe('PASS');
+    expect(early.window.endedBy).toBe('deferred');
+    expect(earlyMs).toBeLessThan(1300);
+    const final = await pw!.done;
+    expect(final.status).toBe('PASS');
+    expect(final.window.endedBy).toBe('quiet');
+    expect(final.window.watchedAfterStartMs).toBeGreaterThanOrEqual(1400);
+    expect(final.elapsedMs).toBeGreaterThan(earlyMs);
+    expect(pw!.result).toBe(final);
+    // The same restart without deferWindow blocks for the whole window and has no pending part.
+    startsAt();
+    const blocking = await go();
+    expect(pendingWindowOf(blocking)).toBeUndefined();
+    expect(blocking.window.watchedAfterStartMs).toBeGreaterThanOrEqual(1400);
+  }, 30_000);
+
+  it('an error 1 s after the start, while the next step would run, makes the restart FAIL, attributed to the restart', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.onCanary = (n) => printCanary(n);
+    startsAt(() => void setTimeout(() => bridgeError('myres', 'late boom'), 1000));
+    const early = await go({ deferWindow: true, settleMs: 3000 });
+    expect(early.status).toBe('PASS');
+    const final = await pendingWindowOf(early)!.done;
+    expect(final.status).toBe('FAIL');
+    expect(final.errors).toHaveLength(1);
+    expect(final.errors[0]!.text).toMatch(/late boom/);
+    expect(final.window.endedBy).toBe('early-fail');
+  }, 30_000);
+
+  it('first restart of a session (canary unsupported, full window) still gets the full coverage', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    startsAt(() => void setTimeout(() => bridgeError('myres', 'late boom in the full window'), 1200));
+    const early = await go({ deferWindow: true, settleMs: 1800 });
+    const final = await pendingWindowOf(early)!.done;
+    expect(final.window.mode).toBe('full');
+    expect(final.status).toBe('FAIL');
+    expect(final.errors[0]!.text).toMatch(/full window/);
+    expect(sessionOf(env.ctx).watching).toBe(0);
+  }, 30_000);
+
+  it('a resource with server JS is covered for its full rule: a STDERR rejection 3 s after the start still fails it', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    write(join(env.dir, 'resources', '[test]', 'jsres', 'fxmanifest.lua'), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'trap.js'\n");
+    write(join(env.dir, 'resources', '[test]', 'jsres', 'trap.js'), '// trap\n');
+    startsAt(
+      () =>
+        void setTimeout(
+          () => appendFileSync(env.log, ['║              STDERR║ (node:1) UnhandledPromiseRejectionWarning: Error: JS boom', '║              STDERR║     at @jsres/trap.js:3:9', ''].join('\n')),
+          3000,
+        ),
+      'jsres',
+    );
+    const t0 = Date.now();
+    const early = await go({ deferWindow: true, settleMs: 300 }, 'jsres');
+    expect(Date.now() - t0).toBeLessThan(2500);
+    const final = await pendingWindowOf(early)!.done;
+    expect(final.status).toBe('FAIL');
+    expect(final.errors[0]).toMatchObject({ file: '@jsres/trap.js', line: 3 });
+    expect(final.window.watchedAfterStartMs).toBeGreaterThanOrEqual(3000);
+  }, 40_000);
+
+  it('runTests, a missing client start and an error before the grace keep the restart blocking', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    env.onCanary = (n) => printCanary(n);
+    startsAt();
+    const tests = await go({ deferWindow: true, runTests: true, settleMs: 400 });
+    expect(pendingWindowOf(tests)).toBeUndefined();
+    // An error right at the start: FAIL at once, nothing deferred.
+    startsAt(() => bridgeError('myres', 'boom at start'));
+    const failing = await go({ deferWindow: true, settleMs: 400 });
+    expect(pendingWindowOf(failing)).toBeUndefined();
+    expect(failing.status).toBe('FAIL');
+  }, 30_000);
+});
+
+describe('serverOnly flag of the restart result', () => {
+  it('true when the resource has client code and the client start was not seen, status stays PASS', async () => {
+    env = await setup({ rcon: false, bridge: true });
+    write(join(env.dir, 'resources', '[test]', 'clires', 'fxmanifest.lua'), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 's.lua'\nclient_script 'c.lua'\n");
+    write(join(env.dir, 'resources', '[test]', 'clires', 's.lua'), 'local a = 1\n');
+    write(join(env.dir, 'resources', '[test]', 'clires', 'c.lua'), 'local b = 2\n');
+    let clientStarts = false;
+    env.onCommand = (cmd) => {
+      if (cmd === 'ensure clires' || cmd === 'ensure myres') {
+        const res = cmd.slice(7);
+        pushBridge('resource', `Starting resource ${res}`, 'info', { channel: 'resources', resource: res });
+        pushBridge('resource', `Started resource ${res}`, 'info', { channel: 'resources', resource: res });
+        if (clientStarts && res === 'clires') setTimeout(() => pushBridge('resource', 'client Started resource clires', 'info', { channel: 'client:1', resource: 'clires' }), 100);
+      }
+      return '';
+    };
+    const go = (resource: string) => restartAndVerify(env.ctx, { resource, settleMs: 300, pollMs: 50, timeoutMs: 3000 });
+    const noPlayer = await go('clires');
+    expect(noPlayer.status).toBe('PASS');
+    expect(noPlayer.serverOnly).toBe(true);
+    const serverOnlyRes = await go('myres');
+    expect(serverOnlyRes.status).toBe('PASS');
+    expect(serverOnlyRes.serverOnly).toBe(false);
+    env.players = [{ id: 1, name: 'dev' }];
+    clientStarts = true;
+    const seen = await go('clires');
+    expect(seen.status).toBe('PASS');
+    expect(seen.clientStart).toBe('bridge (client event)');
+    expect(seen.serverOnly).toBe(false);
+  }, 30_000);
 });

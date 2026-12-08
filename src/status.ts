@@ -151,38 +151,42 @@ export async function getStatus(ctx: AppContext): Promise<StatusReport> {
   }
 
   const players: StatusReport['players'] = { count: null };
-  if (server.up) {
-    try {
-      const list = await getJson(ctx, '/players.json');
-      if (Array.isArray(list)) players.count = list.length;
-    } catch {
-      // players.json can be disabled; the bridge ping below also lists players.
-    }
-  }
-
   const rcon: StatusReport['rcon'] = { configured: !!config.rconPassword, ok: false };
-  if (rcon.configured && server.up) {
-    try {
-      await ctx.rcon.send('version');
-      rcon.ok = true;
-    } catch (e) {
-      rcon.error = explainError(e, config);
-      if (e instanceof RconError && e.code !== 'TIMEOUT') missing.push(rcon.error);
-    }
-  }
-
   let security: BridgeSecurity | undefined;
   let bridgeInput: boolean | null = null;
   let bridgePlayer: boolean | null = null;
   let bridgeWorld: boolean | null = null;
   let frameworkWarning: string | undefined;
   const bridge: StatusReport['bridge'] = { configured: !!config.bridgeToken, ok: false };
-  if (bridge.configured && server.up) {
+
+  const readPlayers = async (): Promise<void> => {
+    try {
+      const list = await getJson(ctx, '/players.json');
+      if (Array.isArray(list)) players.count = list.length;
+    } catch {
+      // players.json can be disabled; the bridge ping below also lists players.
+    }
+  };
+  // One RCON send, as before. Its errors are added to "missing" after the reads, so the order of the list stays the same.
+  let rconMissing: string | undefined;
+  const readRcon = async (): Promise<void> => {
+    try {
+      await ctx.rcon.send('version');
+      rcon.ok = true;
+    } catch (e) {
+      rcon.error = explainError(e, config);
+      if (e instanceof RconError && e.code !== 'TIMEOUT') rconMissing = rcon.error;
+    }
+  };
+  let bridgeMissing: string | undefined;
+  let pingPlayers: BridgePlayer[] | undefined;
+  const readBridge = async (): Promise<void> => {
     try {
       const p = await ctx.bridge.ping();
       bridge.ok = true;
       bridge.version = p.version;
-      players.list = p.players.map((pl) => ({ ...pl, name: sanitizeUntrusted(pl.name, 64) }));
+      pingPlayers = p.players.map((pl) => ({ ...pl, name: sanitizeUntrusted(pl.name, 64) }));
+      players.list = pingPlayers;
       security = p.security;
       bridgeInput = Array.isArray(p.features) && p.features.includes('input');
       bridgePlayer = Array.isArray(p.features) && p.features.includes('player');
@@ -201,12 +205,18 @@ export async function getStatus(ctx: AppContext): Promise<StatusReport> {
         if (f.ready === false) frameworkWarning = `Framework ${fw.name ?? '?'} is not ready (its resource is not started).`;
         if (typeof f.warning === 'string') frameworkWarning = `Bridge framework: ${sanitizeUntrusted(f.warning, 200)}`;
       }
-      players.count ??= p.players.length;
     } catch (e) {
       bridge.error = explainError(e, config);
-      if (e instanceof BridgeError && e.code !== 'UNREACHABLE') missing.push(bridge.error);
+      if (e instanceof BridgeError && e.code !== 'UNREACHABLE') bridgeMissing = bridge.error;
     }
+  };
+  // The three reads are independent once the server answers: run them together.
+  if (server.up) {
+    await Promise.all([readPlayers(), rcon.configured ? readRcon() : undefined, bridge.configured ? readBridge() : undefined]);
+    if (pingPlayers) players.count ??= pingPlayers.length;
   }
+  if (rconMissing) missing.push(rconMissing);
+  if (bridgeMissing) missing.push(bridgeMissing);
 
   const ds = ctx.devcon.status();
   const gs = ctx.devconGate.status();
@@ -294,4 +304,62 @@ function securityWarnings(ctx: AppContext, cfg: StatusReport['serverCfg'], sec: 
     if (sec.localAddrsKnown === false) w.push('The bridge has not seen this machine\'s addresses yet (X-MCP-Local-Addrs): LAN-address players of your own PC count as untrusted until it has.');
   }
   return w;
+}
+
+/**
+ * The machine readable block of the status text, without what the text above it already says. The field names are the
+ * same as in the full report. Missing items and security warnings are not repeated here, they are printed in full above.
+ */
+export function compactStatus(s: StatusReport): Record<string, unknown> {
+  const base = (p: string | null | undefined): string | null => (p ? (p.split(/[\/]/).pop() ?? p) : null);
+  const { path: _cfgPath, ...cfg } = s.serverCfg;
+  const { path: _logPath, ...log } = s.serverLog;
+  const { url: _url, ...server } = s.server;
+  return {
+    server: s.server.up ? server : s.server,
+    players: s.players,
+    rcon: s.rcon,
+    // The framework is in the line above the block: not repeated here.
+    bridge: (({ framework: _f, ...b }) => (s.bridge.framework ? b : s.bridge))(s.bridge),
+    // The note about the off mode repeats the default, it stays only when something else is going on.
+    devcon: s.devcon.mode === 'off' ? { mode: s.devcon.mode, state: s.devcon.state } : s.devcon,
+    serverLog: s.serverLog.exists ? log : s.serverLog,
+    clientLog: { ...s.clientLog, latest: base(s.clientLog.latest) },
+    serverCfg: s.serverCfg.found ? cfg : s.serverCfg,
+    input: {
+      mode: s.input.mode,
+      bridgeInput: s.input.bridgeInput,
+      nuiDevtools: (({ browser: _b, ...n }) => n)(s.input.nuiDevtools),
+      osInput: { enabled: s.input.osInput.enabled, ...(s.input.osInput.windowFound !== undefined ? { windowFound: s.input.osInput.windowFound } : {}), ...(s.input.osInput.foreground !== undefined ? { foreground: s.input.osInput.foreground } : {}) },
+      // The fixed background input note is left out. Notes about something wrong stay.
+      notes: s.input.notes.filter((n) => !n.startsWith('background input works with the game behind other windows')),
+    },
+    // The numeric limits are fixed bridge settings: verbose true has them. The flags that decide what is allowed stay.
+    ...(s.security ? { security: compactSecurity(s.security) } : {}),
+  };
+}
+
+function compactSecurity(sec: NonNullable<StatusReport['security']>): Record<string, unknown> {
+  const { execLimits: _e, inputLimits: _i, worldLimits: _w, maxPlayers: _m, players: _p, ...rest } = sec as unknown as Record<string, unknown>;
+  return rest;
+}
+
+/** Warnings that describe the normal state of a private dev server. They are named in one line, the full text is in verbose. */
+const STANDING = [/^mcp_bridge_dev is "true"/, /^server\.cfg listens on 0\.0\.0\.0 and sets rcon_password/, /^sv_maxclients is \d+: this looks like a public server/];
+const STANDING_SHORT = ['bridge dev routes on (mcp_bridge_dev true)', 'RCON password with the server on 0.0.0.0', 'sv_maxclients above 8'];
+
+/** The status text. Default: a short answer, security warnings verbatim only when something besides the standing dev setup is wrong. */
+export function renderStatus(s: StatusReport, verbose: boolean): string {
+  const head = s.missing.length === 0 ? 'All channels ready.' : `Missing prerequisites:\n- ${s.missing.join('\n- ')}`;
+  const fw = frameworkLine(s.bridge);
+  const fwPart = fw ? `\n\n${fw}` : '';
+  if (verbose) {
+    const warn = s.warnings.length > 0 ? `\n\nSecurity warnings:\n- ${s.warnings.join('\n- ')}` : '';
+    return `${head}${warn}${fwPart}\n\n${JSON.stringify(s, null, 2)}`;
+  }
+  const loud = s.warnings.filter((w) => !STANDING.some((re) => re.test(w)));
+  const standing = STANDING.map((re, i) => (s.warnings.some((w) => re.test(w)) ? STANDING_SHORT[i] : undefined)).filter((x): x is string => x !== undefined);
+  const warn = loud.length > 0 ? `\n\nSecurity warnings:\n- ${loud.join('\n- ')}` : '';
+  const note = standing.length > 0 ? `\n\nStanding dev setup notes: ${standing.join(', ')}. status with verbose true prints the full warnings.` : '';
+  return `${head}${warn}${note}${fwPart}\n\n${JSON.stringify(compactStatus(s))}`;
 }

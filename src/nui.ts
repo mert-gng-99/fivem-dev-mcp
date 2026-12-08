@@ -373,6 +373,16 @@ export class NuiDevtools {
     return value as T;
   }
 
+  /** True while the socket is open and nothing broke it. A shared session checks this before it reuses a client. */
+  get usable(): boolean {
+    return !this.closed && this.ws !== undefined && this.failure === undefined;
+  }
+
+  /** Milliseconds since connect() started. */
+  get ageMs(): number {
+    return this.startedAt === 0 ? 0 : Date.now() - this.startedAt;
+  }
+
   close(): void {
     this.closed = true;
     this.abort(new FivemMcpError('NUI_UNAVAILABLE', 'the NUI debugger session is closed'));

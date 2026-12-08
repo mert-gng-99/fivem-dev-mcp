@@ -206,7 +206,7 @@ describe('stopping, skipping and continuing', () => {
     expect(statuses(r)).toEqual(['TIMEOUT', 'PASS', 'TIMEOUT']);
     expect(r.failedSteps).toBe(2);
     expect(r.failure?.index).toBe(1);
-    expect(renderReport(r).text).toMatch(/2 steps failed \(continueOnFail was on\)/);
+    expect(renderReport(r).text).toMatch(/2 steps failed\. Detail below is the one that names the cause first/);
   });
 
   it('an error of the resource during an input step fails that step with the error and file:line', async () => {
@@ -346,6 +346,15 @@ describe('waits', () => {
     const e = await run([press(), { do: 'expect', all: [{ kind: 'ui', frame: 'mcp_seltest', state: 'closed' }] }]);
     expect(e.status).toBe('FAIL');
     expect(e.failure?.detail).toMatch(/never seen loaded in this run/);
+  });
+
+  it('review round 4: a frame whose page did not answer is neither closed nor open', async () => {
+    kit.frames = [{ name: 'shop', visible: false, focused: false, unread: true }];
+    const w = await run([{ do: 'wait_ui', frame: 'shop', state: 'closed', timeoutMs: 100 }]);
+    expect(w.status).toBe('TIMEOUT');
+    const e = await run([press(), { do: 'expect', all: [{ kind: 'ui', frame: 'shop', state: 'closed' }] }]);
+    expect(e.status).toBe('FAIL');
+    expect(e.failure?.detail).toMatch(/not read/);
   });
 
   it('wait_coords follows the player and times out with the last distance', async () => {
@@ -606,6 +615,7 @@ describe('review regressions: windows, overflow and the event cap', () => {
         asked++;
         sessionOf(ctx).canaryProven = true;
       },
+      proofFresh: async () => true,
     };
     const s = requireScenario({ resource: 'myres', steps: [{ do: 'sleep', ms: 1 }] });
     const r = await runScenario(kit.ctx, s, META, {}, deps);
@@ -622,10 +632,53 @@ describe('review regressions: windows, overflow and the event cap', () => {
       now: () => clock,
       sleep: async (ms: number) => void (clock += ms),
       confirmProof: async (ctx: AppContext) => void (sessionOf(ctx).canaryProven = true),
+      proofFresh: async () => true,
     };
     const r = await runScenario(kit.ctx, requireScenario({ resource: 'myres', steps: [{ do: 'sleep', ms: 1 }] }), META, {}, deps);
     expect(r.drain.watchedMs).toBeGreaterThanOrEqual(6000);
     expect(renderReport(r).text).toMatch(/full drain: the resource has server JS/);
+  });
+
+  it('review: a proof that no longer belongs to the running bridge gives the full drain, not the 2 s one', async () => {
+    let clock = 1_000_000;
+    let checked = 0;
+    sessionOf(kit.ctx).canaryProven = true;
+    const deps = {
+      ...kit.deps,
+      now: () => clock,
+      sleep: async (ms: number) => void (clock += ms),
+      // The bridge restarted since the proof: the fresh check drops it.
+      proofFresh: async (ctx: AppContext) => {
+        checked++;
+        sessionOf(ctx).canaryProven = false;
+        return false;
+      },
+    };
+    const r = await runScenario(kit.ctx, requireScenario({ resource: 'myres', steps: [{ do: 'sleep', ms: 1 }] }), META, {}, deps);
+    expect(checked).toBe(1);
+    expect(r.drain.watchedMs).toBeGreaterThanOrEqual(6000);
+    expect(renderReport(r).text).toMatch(/full drain: covers the fxserver\.log flush/);
+  });
+
+  it('review: the default fresh check refuses the short drain when the bridge ping fails', async () => {
+    let clock = 1_000_000;
+    sessionOf(kit.ctx).canaryProven = true;
+    const bridge = kit.ctx.bridge as unknown as { ping: () => Promise<unknown> };
+    const ping = bridge.ping;
+    let calls = 0;
+    const deps = { ...kit.deps, now: () => clock, sleep: async (ms: number) => void (clock += ms) };
+    const s = requireScenario({ resource: 'myres', steps: [{ do: 'sleep', ms: 1 }] });
+    bridge.ping = async () => {
+      // The steps may ping, the drain check comes last: fail from the drain on.
+      if (++calls > 0 && clock > 1_000_000) throw new Error('down');
+      return ping.call(bridge);
+    };
+    try {
+      const r = await runScenario(kit.ctx, s, META, {}, deps);
+      expect(r.drain.watchedMs).toBeGreaterThanOrEqual(6000);
+    } finally {
+      bridge.ping = ping;
+    }
   });
 
   it('a restart step keeps 3 x settleMs inside the scenario budget and says so', async () => {

@@ -24,8 +24,44 @@ function cursorMac(payload: string): string {
 
 /** Cursor tokens are HMAC-signed with a per-process key: a hand-made token (e.g. with a foreign file path) is rejected. */
 export function encodeCursor(c: Cursor): CursorToken {
-  const payload = Buffer.from(JSON.stringify(c), 'utf8').toString('base64url');
+  const payload = Buffer.from(JSON.stringify(internPaths(c)), 'utf8').toString('base64url');
   return `${payload}.${cursorMac(payload)}`;
+}
+
+// Log paths are long and repeat in every token. The token is only valid in this process (its signing key is), so the
+// path is replaced by a short number from a table of this process. Only encodeCursor adds entries to the table.
+const pathTable: string[] = [];
+const PATH_REF = /^#(\d{1,4})$/;
+
+function internPath(p: string): string {
+  let i = pathTable.indexOf(p);
+  if (i < 0) {
+    if (pathTable.length >= 1000) return p;
+    i = pathTable.push(p) - 1;
+  }
+  return `#${i}`;
+}
+
+function internPaths(c: Cursor): Cursor {
+  const out: Cursor = { ...c };
+  if (c.server) out.server = { ...c.server, path: internPath(c.server.path) };
+  if (c.client) out.client = { ...c.client, path: internPath(c.client.path) };
+  return out;
+}
+
+/** The inverse of internPaths. A reference that this process never issued makes the token invalid. */
+function resolvePaths(c: Cursor): Cursor | undefined {
+  const out: Cursor = { ...c };
+  for (const k of ['server', 'client'] as const) {
+    const f = c[k];
+    if (!f) continue;
+    const m = typeof f.path === 'string' ? PATH_REF.exec(f.path) : null;
+    if (!m) continue;
+    const path = pathTable[Number(m[1])];
+    if (path === undefined) return undefined;
+    out[k] = { ...f, path };
+  }
+  return out;
 }
 
 /** Returns a fresh empty cursor for undefined/empty input; throws on garbage or a bad signature. */
@@ -45,7 +81,9 @@ export function decodeCursor(token: CursorToken | undefined | null): Cursor {
     throw bad();
   }
   if (typeof parsed !== 'object' || parsed === null || (parsed as { v?: unknown }).v !== 1) throw bad();
-  return parsed as Cursor;
+  const resolved = resolvePaths(parsed as Cursor);
+  if (!resolved) throw bad();
+  return resolved;
 }
 
 /**

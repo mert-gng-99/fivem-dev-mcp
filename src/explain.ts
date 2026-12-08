@@ -21,7 +21,7 @@ export function explainError(e: unknown, config?: Config): string {
       case 'INVALID_PASSWORD':
         return 'The RCON password contains whitespace, which FXServer cannot parse. Pick a password without spaces in both places.';
       case 'TIMEOUT':
-        return `No RCON reply from ${where}. The server is probably not running: start it from txAdmin, then call status.`;
+        return `No RCON reply from ${where} in time. Either the server is not running, or it dropped the command under its RCON limit (5 quick commands, then 1 every 5 s, shared by every RCON client: other MCP processes and txAdmin count too). Call status: when the bridge answers, the server runs and the command can be sent again in a few seconds.`;
       case 'QUEUE_FULL':
         return 'Too many queued RCON commands (server limit is 1 per 5 s after a burst of 5). Wait a few seconds and retry.';
       case 'INVALID_COMMAND':

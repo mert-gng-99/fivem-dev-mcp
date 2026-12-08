@@ -4,8 +4,9 @@ import { z } from 'zod/v4';
 import { guardCommandCtx, runConsole } from '../console.js';
 import type { AppContext } from '../context.js';
 import { FivemMcpError } from '../errors.js';
-import { restartAndVerify } from '../restart.js';
-import { frameworkLine, getStatus } from '../status.js';
+import { fastProvenFresh, startCanary } from '../lateErrors.js';
+import { pendingWindowOf, restartAndVerify } from '../restart.js';
+import { getStatus, renderStatus } from '../status.js';
 import { clipOutput, defineTool, json, ok, untrustedBlock } from './common.js';
 import { executeScenario, prepareThen, thenShape } from './scenarioTools.js';
 import { renderRestart } from './restartRender.js';
@@ -25,15 +26,17 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
         'Call first in a session, or when another tool reports that something is unreachable. Shows whether FXServer is up, ' +
         'RCON, the mcp_bridge resource, the client log and the F8 socket mode, player count, log files, and a "missing" list of ' +
         'setup steps the user still has to do.',
-      input: z.object({}),
+      input: z.object({ verbose: z.boolean().optional().describe('Print the full report (paths, notes). Default false: a short block') }),
       readOnly: true,
     },
-    async () => {
+    async (a) => {
+      // The canary proof needs a few seconds to reach fxserver.log: start it with the status call, so a restart that
+      // follows a few seconds later already has it. A proof held from an earlier run of the bridge is dropped first
+      // (server or mcp_bridge restarted since), so a new canary is asked for at once.
+      await fastProvenFresh(ctx).catch(() => false);
+      startCanary(ctx);
       const s = await getStatus(ctx);
-      const head = s.missing.length === 0 ? 'All channels ready.' : `Missing prerequisites:\n- ${s.missing.join('\n- ')}`;
-      const warn = s.warnings.length > 0 ? `\n\nSecurity warnings:\n- ${s.warnings.join('\n- ')}` : '';
-      const fw = frameworkLine(s.bridge);
-      return ok(`${head}${warn}${fw ? `\n\n${fw}` : ''}\n\n${json(s)}`);
+      return ok(renderStatus(s, a.verbose === true));
     },
   );
 
@@ -44,13 +47,14 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
     {
       title: 'Restart a resource and verify it',
       description:
-        'Use after every edit to a resource. It includes the Lua syntax check (no separate lua_check call; no restart if it fails), then refresh + ensure via RCON ' +
-        '(bridge fallback), waits for "Started resource", lets logs settle (txAdmin flushes fxserver.log every ~5 s), and ' +
-        'returns PASS/FAIL/TIMEOUT with this resource\'s errors resolved to file:line plus code context. Errors of other ' +
-        'resources are counted separately as "unrelated" (a count and the first 3 lines, verbose true for all). If there is no client log or no player in game the verdict covers the server side only. ' +
-        'The result states the log window it watched and its timings (phaseMs). then runs a scenario (a saved name or inline steps, see run_scenario) right after a PASS, so edit, restart and test is one call (a first restart step of the same resource reuses this restart). With then this tool also sends input to the game (keys, NUI clicks and typing, teleports) and reads the player, under the same dev gate, input lock and rate limit as the input tools. A short window is used only after an earlier restart proved that the bridge channel delivers everything fxserver.log has, never for the first restart of a session or a resource with server JS, and thorough true forces the full one. With a player in game, a PASS also needs the client to report its own start of the resource, else the status is INCOMPLETE. A FAIL ends early once an error of the new instance is certain, and a start that hangs after "Starting" is reported before the timeout. Errors that arrive after the result are shown at the top of the next verifying tool result. ' +
+        'Use after every edit to a resource. It includes the Lua syntax check (no separate lua_check call, no restart if it fails), then refresh and ensure via RCON ' +
+        '(bridge fallback), waits for "Started resource", lets the logs settle and returns PASS, FAIL or TIMEOUT with the errors of this resource resolved to file:line plus code context. ' +
+        'Errors of other resources are counted as "unrelated" (verbose true lists them all). Without a client log or a player in game the verdict covers the server side only (PASS_SERVER_ONLY when the resource has client code). ' +
+        'The result names the log window it watched and its timings. A short window is used only after an earlier restart proved the bridge channel, and never for a resource with server JS. thorough true forces the full one. ' +
+        'With a player in game a PASS also needs the client to report its start of the resource, else INCOMPLETE. A FAIL ends early once an error of the new instance is certain, and a start that hangs after "Starting" is reported before the timeout. Errors that arrive after the result show at the top of the next verifying tool result. ' +
+        'then runs a scenario (a saved name or inline steps, see run_scenario) right after a PASS, so edit, restart and test is one call (a first restart step of the same resource reuses this restart). With then this tool also sends input to the game (keys, NUI clicks and typing, teleports) and reads the player, under the same dev gate, input lock and rate limit as the input tools. ' +
         'PASS means the resource started without errors. Code in event handlers and key handlers only runs when the event fires, so trigger it (press_key, nui_click, exec_lua) to test it. ' +
-        'Protected resources (config.protectedResources) are refused unless force=true; the bridge itself is always refused.',
+        'Protected resources (config.protectedResources) are refused unless force=true, the bridge itself is always refused.',
       input: z.object({
         resource: resourceName.describe('Resource folder name, e.g. "qb-garages"'),
         timeoutMs: z.number().int().min(1000).max(120000).optional().describe('Max wait for the start signal. Default 20000'),
@@ -73,13 +77,26 @@ export function registerServerTools(server: McpServer, ctx: AppContext): void {
         ...(a.runTests !== undefined ? { runTests: a.runTests } : {}),
         ...(a.thorough !== undefined ? { thorough: a.thorough } : {}),
         ...(a.force !== undefined ? { force: a.force } : {}),
+        // With a scenario behind it the restart may return once the start is confirmed: the rest of its log window runs
+        // alongside the scenario and is judged before the verdict.
+        ...(then && a.runTests !== true ? { deferWindow: true } : {}),
       });
-      const text = renderRestart(r, a.verbose === true);
-      if (!then) return ok(text);
-      if (r.status !== 'PASS') return ok(`${text}\n\nthen: skipped, the restart status is ${r.status}. The scenario runs only after a PASS.`);
+      if (!then) return ok(renderRestart(r, a.verbose === true));
+      if (r.status !== 'PASS') return ok(`${renderRestart(r, a.verbose === true)}\n\nthen: skipped, the restart status is ${r.status}. The scenario runs only after a PASS.`);
       // A first scenario step that restarts the same resource reuses this restart instead of a second one.
       const s = await executeScenario(ctx, then, { priorRestart: r, ...(a.then?.screenshotOnFail !== undefined ? { screenshotOnFail: a.then.screenshotOnFail } : {}) });
-      return { content: [{ type: 'text' as const, text: clipOutput(`${text}\n\nthen: ${s.status}\n${s.text}`) }, ...s.images.map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }))] };
+      // The window of an early restart is complete by now unless the scenario budget ran out first: show the final result.
+      const pw = pendingWindowOf(r);
+      let finalRestart = r;
+      let note = '';
+      if (pw) {
+        if (pw.result === undefined && pw.error === undefined) await pw.done.catch(() => undefined);
+        if (pw.result) finalRestart = pw.result;
+        else note = '\n\nThe log window of the restart could not be completed, so its verdict is not final.';
+      }
+      const text = renderRestart(finalRestart, a.verbose === true);
+      const head = finalRestart.status === 'PASS' ? '' : `\n\nthe restart ended ${finalRestart.status} after the scenario had started (its log window ran alongside the scenario).`;
+      return { content: [{ type: 'text' as const, text: clipOutput(`${text}${head}${note}\n\nthen: ${s.status}\n${s.text}`) }, ...s.images.map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }))] };
     },
   );
 
